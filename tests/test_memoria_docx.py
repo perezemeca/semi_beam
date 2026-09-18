@@ -46,6 +46,43 @@ def _export_with_verification(tmp_path, verification: dict) -> str:
     return _document_xml(out)
 
 
+def test_docx_uses_raw_fs_for_component_color_and_conclusion(tmp_path):
+    out = tmp_path / "memoria.docx"
+    export_memoria_docx(
+        out,
+        verification={
+            "fs_required": 2.9,
+            "n_beams": 2,
+            "headers": ["Sección", "FS"],
+            "data": [["1", "2.9"]],
+            "row_ok": [False],
+            "cards": [
+                {
+                    "sec": "1",
+                    "moment_kgcm": 3536790.0,
+                    "fs_text": "2.9",
+                    "governing_component": {"component": "Alma", "material": "F36", "fs": 2.899},
+                    "component_checks": [
+                        {
+                            "component": "Alma",
+                            "material": "F36",
+                            "fs": 2.899,
+                            "sigma_adm_kgcm2": 3619.993,
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+
+    text = _document_text(out)
+    xml = _document_xml(out)
+
+    assert "NO CUMPLE" in text
+    assert 'w:fill="FDECEC"' in xml
+    assert 'w:fill="FEE2E2"' in xml
+
+
 def test_export_memoria_docx_includes_deflection_image():
     with tempfile.TemporaryDirectory() as td:
         out = os.path.join(td, "memoria.docx")
@@ -210,6 +247,8 @@ def test_docx_renders_table_values(tmp_path):
     assert "987.65" in xml
     assert "432.10" in xml
     assert "1500" in xml
+    assert "Wdisp" in xml
+    assert "Wnec" in xml
 
 
 def test_docx_renders_simple_web_configuration(tmp_path):

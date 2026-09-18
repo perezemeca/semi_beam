@@ -4,6 +4,13 @@ Calculeitor / semi_beam es una aplicacion de escritorio para calculo estructural
 
 La aplicacion permite cargar geometria longitudinal, apoyos, cargas y secciones; generar esquema de cuerpo libre (FBD), diagramas de corte `V(x)`, momento `M(x)`, deformada, verificacion de seccion a flexion y memoria de calculo DOCX.
 
+## Documentacion tecnica
+
+- [Modelo estructural, unidades, componentes, hipotesis y limitaciones](docs/modelo_estructural.md).
+- [Validacion, benchmarks historicos y cierre de etapa](docs/validacion.md).
+
+El README funciona como punto de entrada operativo. Las ecuaciones, decisiones de modelado y evidencias de validacion se mantienen en esos documentos para evitar duplicacion.
+
 ## Stack
 
 - Python
@@ -12,6 +19,16 @@ La aplicacion permite cargar geometria longitudinal, apoyos, cargas y secciones;
 - NumPy
 - ReportLab
 - python-docx
+
+## Resumen del modelo estructural
+
+- El equilibrio y los diagramas se resuelven sobre un modelo longitudinal estatico.
+- La verificacion de flexion usa el momento total y la inercia total de dos vigas simetricas mas los componentes estructurales activados.
+- La seccion compuesta se reconstruye con rectangulos, centroide comun y terminos de Steiner.
+- En un taper se interpolan dimensiones geometricas y se recalcula `I(x)`; no se interpola `I` directamente.
+- Wnec, Wdisp y FS pertenecen al mismo componente gobernante. La decision `OK/NO OK` usa el FS sin redondear.
+
+La accion compuesta, la compatibilidad de deformaciones y el reparto simetrico entre largueros son hipotesis del modelo. Calculeitor no dimensiona las uniones necesarias para garantizar esa colaboracion ni sustituye verificaciones de pandeo, fatiga, torsion o concentraciones locales. Ver el [alcance mecanico completo](docs/modelo_estructural.md#qué-calcula-qué-supone-y-qué-no-verifica).
 
 ## Pestañas principales
 
@@ -161,6 +178,8 @@ Componentes:
 
 El resultado final se toma desde el componente gobernante, es decir, el componente con menor factor de seguridad valido.
 
+La tabla muestra `Wnec` (modulo resistente necesario) y `Wdisp` (modulo resistente disponible) del mismo componente gobernante. Para ese componente, `Wdisp/Wnec` coincide con el FS crudo. El redondeo visible no interviene en la decision. El desarrollo completo y la explicacion de la sintesis historica `max(Wnec_i)` con `I/cmax` estan en la [documentacion del modelo](docs/modelo_estructural.md#materiales-y-resistencia-a-flexión).
+
 ### Bastidor lateral
 
 - Perfil C lateral.
@@ -175,7 +194,8 @@ El resultado final se toma desde el componente gobernante, es decir, el componen
 
 - Refuerzo vertical opcional paralelo al alma del bastidor lateral.
 - Ubicacion fija: `40 mm` hacia el centro desde el eje del bastidor lateral (`x = -1210 mm` y `x = 1210 mm` con semiancho `1250 mm`).
-- Altura igual a la altura configurada del bastidor lateral.
+- Requiere bastidor lateral activo para participar estructuralmente. Si se desactiva el bastidor, se conserva la seleccion del refuerzo pero se excluye del calculo.
+- Su area adicional se cuenta entre las caras internas de las alas del bastidor: altura neta `h_bastidor - 2 * 4.7625 mm`. Las intersecciones con las alas ya pertenecen al perfil C y no se suman otra vez.
 - Espesores disponibles: `3/16"`, `1/4"`, `5/16"` y `3/8"`.
 - Aporta al calculo de centroide, inercia, modulo resistente y FS.
 
@@ -204,6 +224,16 @@ El resultado final se toma desde el componente gobernante, es decir, el componen
 - Reemplaza el alma central por dos almas simetricas respecto del centro geometrico de la planchuela.
 - El usuario define la distancia desde el centro geometrico de la planchuela hasta la cara interna de cada alma.
 - La configuracion se guarda/carga en `.sbeam` y se exporta a DOCX.
+
+### Perfil longitudinal de inercia para flecha
+
+- Las filas representan estaciones de una geometria continua: entre ellas se interpolan linealmente la altura y el espesor del alma. En cada posicion se reconstruye la seccion y se recalculan areas, centroide e `I`; no se interpola `I` directamente.
+- La activacion de doble alma cambia abruptamente en la estacion correspondiente (intervalos `[x_i, x_siguiente)`). Su distancia a las caras internas se interpola solo entre dos estaciones con doble alma activa; antes de una desactivacion se conserva la distancia de la ultima estacion activa.
+- Las filas se ordenan por posicion; si se repite una estacion, prevalece la ultima fila valida ingresada.
+- Fuera del rango de estaciones se conserva la geometria base de la fila extrema. No se infiere un final de doble alma sin una fila que cambie su configuracion.
+- El chapon se evalua en cada posicion consultada, solo en `0 <= x <= largo_chapon_mm`, aunque no haya filas en sus extremos o exista una sola fila.
+- Los espesores de alas, dimensiones del piso y bastidor y espesor de refuerzo son globales; el ancho de alas es fijo. No tienen valores por fila que interpolar. Sus activaciones siguen siendo booleanas y las correcciones de dependencia y area neta del refuerzo se mantienen.
+- Dentro de cada taper, `I(x)` es continua mientras no cambie la presencia de un componente. Las secciones uniformes conservan su inercia.
 
 ## Estados no verificables
 
@@ -282,6 +312,8 @@ Entrada alternativa:
 
 ## Validaciones
 
+Estado de cierre verificado: `174 passed`. La matriz de cobertura y los benchmarks Bitren reproducidos estan en [docs/validacion.md](docs/validacion.md).
+
 Instalar dependencias de desarrollo:
 
 ```powershell
@@ -317,29 +349,41 @@ En algunos entornos `rtk pytest -p no:cacheprovider` puede responder `Pytest: No
 
 ## Empaquetado
 
-El archivo de PyInstaller es:
+Prerrequisitos:
 
-```text
-calculeitor.spec
-```
+- Windows con Python compatible con las dependencias del proyecto.
+- Entorno `.venv` creado.
+- `requirements-dev.txt` instalado; incluye PyInstaller.
+- Assets versionados presentes en `assets/branding/` y `assets/templates/`.
 
-Comando de armado:
+Activar el entorno y generar el ejecutable con el mecanismo vigente:
 
 ```powershell
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean .\calculeitor.spec
+.\.venv\Scripts\Activate.ps1
+python -m PyInstaller .\calculeitor.spec --noconfirm --clean
 ```
 
-Salida esperada:
+`calculeitor.spec` usa `scripts/run_app.py` como entrada y genera normalmente:
 
 ```text
 dist\Calculeitor.exe
 ```
+
+Smoke manual recomendado despues del build:
+
+1. Abrir `dist\Calculeitor.exe` sin consola visible.
+2. Resolver un caso simple y comprobar FBD, `V(x)`, `M(x)`, deformada y tabla de seccion.
+3. Activar y desactivar bastidor/refuerzo y revisar el preview.
+4. Exportar una memoria DOCX y confirmar Wnec, Wdisp y componente gobernante.
+5. Cerrar y volver a abrir un estudio `.sbeam` de prueba.
 
 Assets incluidos por el `.spec`:
 
 - `src/semi_beam/data/materials_kgcm2.txt`
 - `assets/branding/calculeitor.ico`
 - `assets/templates/memoria_base.docx`
+
+`build/`, `dist/`, caches, logs y salidas generadas estan excluidos por `.gitignore` y no deben versionarse. El `.spec` no requiere modificaciones para el build normal.
 
 ## Estructura clave
 

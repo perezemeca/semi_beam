@@ -3,8 +3,10 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication, QAbstractItemView, QSizePolicy
 
+from semi_beam.ui import section_check_panel as section_check_panel_module
 from semi_beam.ui.section_check_panel import (
     FLEX_NO_DEMAND_TEXT,
     BASTIDOR_LATERAL_DISTANCIA_MM,
@@ -12,6 +14,7 @@ from semi_beam.ui.section_check_panel import (
     SectionCheckPanel,
     build_web_rects,
 )
+from semi_beam.ui.numeric_delegate import TABLE_ERROR_BG
 
 
 def _app():
@@ -36,6 +39,51 @@ def _is_editable(panel: SectionCheckPanel, row: int, col: int) -> bool:
     item = panel.tbl.item(row, col)
     assert item is not None
     return bool(item.flags() & Qt.ItemIsEditable)
+
+
+def test_section_panel_and_report_payload_use_raw_fs_when_display_rounds_to_limit(tmp_path, monkeypatch):
+    _app()
+    panel = SectionCheckPanel()
+    panel.n_min.setValue(2.9)
+    _load_valid_row(panel)
+    panel._recompute_all()
+
+    base_fs = float(panel._collect_section_export_cards()[0]["governing_component"]["fs"])
+    target_fs = 2.899
+    target_moment = 125000.0 * base_fs / target_fs
+    panel.tbl.item(0, panel.COL_M).setText(repr(target_moment))
+    panel._recompute_all()
+
+    card = panel._collect_section_export_cards()[0]
+    raw_fs = float(card["governing_component"]["fs"])
+    _, _, row_ok = panel._collect_table_export_data()
+
+    assert abs(raw_fs - target_fs) < 1e-12
+    assert _cell(panel, 0, panel.COL_FS) == "2.9"
+    assert panel._row_flex_ok[0] is False
+    assert panel.tbl.item(0, panel.COL_FS).background().color() == QColor(TABLE_ERROR_BG)
+    assert row_ok[0] is False
+    assert card["ok"] is False
+
+    payload = panel.build_verification_export_payload(str(tmp_path), dpi=120)
+    assert payload["row_ok"][0] is False
+    assert payload["cards"][0]["ok"] is False
+
+    figures = []
+    real_figure = section_check_panel_module.plt.Figure
+
+    def _capture_figure(*args, **kwargs):
+        figure = real_figure(*args, **kwargs)
+        figures.append(figure)
+        return figure
+
+    monkeypatch.setattr(section_check_panel_module.plt, "Figure", _capture_figure)
+    jpg_path = tmp_path / "tabla.jpg"
+    panel.export_table_jpg(str(jpg_path), dpi=120)
+
+    assert jpg_path.exists()
+    jpg_row_color = figures[0].axes[0].tables[0][(1, panel.COL_FS)].get_facecolor()[:3]
+    assert jpg_row_color == (1.0, 0.82, 0.82)
 
 
 def test_section_panel_editable_flags_survive_refresh_and_clear_results():
@@ -146,6 +194,7 @@ def test_section_panel_frame_reinforcement_options_are_available_and_disabled_by
     assert panel.chk_frame_reinforcement.isChecked() is False
     assert panel.cmb_frame_reinforcement_thickness.isEnabled() is False
 
+    panel.chk_bastidor_lateral.setChecked(True)
     panel.chk_frame_reinforcement.setChecked(True)
 
     assert panel.cmb_frame_reinforcement_thickness.isEnabled() is True
@@ -187,6 +236,8 @@ def test_section_panel_composite_payload_includes_table_values():
         "Jx_cm4": _cell(panel, 0, panel.COL_JX),
         "ybar_cm": _cell(panel, 0, panel.COL_YBAR),
         "cmax_cm": _cell(panel, 0, panel.COL_CMAX),
+        "Wdisp_cm3": _cell(panel, 0, panel.COL_WCRIT),
+        "Wnec_cm3": _cell(panel, 0, panel.COL_WREQ),
         "Wcrit_cm3": _cell(panel, 0, panel.COL_WCRIT),
         "Wreq_cm3": _cell(panel, 0, panel.COL_WREQ),
         "sigma_max_kgcm2": _cell(panel, 0, panel.COL_SIGMAX),
@@ -312,7 +363,7 @@ def test_section_panel_import_accepts_legacy_inner_web_state():
     assert panel.cmb_frame_reinforcement_thickness.currentData() == "3/8"
 
 
-def test_section_panel_frame_reinforcement_duplicates_bastidor_vertical_rect_and_changes_properties():
+def test_section_panel_frame_reinforcement_fits_between_bastidor_flanges_and_changes_properties():
     _app()
     panel = SectionCheckPanel()
     panel.chk_bastidor_lateral.setChecked(True)
@@ -334,8 +385,8 @@ def test_section_panel_frame_reinforcement_duplicates_bastidor_vertical_rect_and
     assert len(rects) == 2
     assert len(bastidor_rects) == 2
     t = float(rects[0].b_mm)
-    assert rects[0].h_mm == bastidor_rects[0].h_mm == panel.n_bastidor_lateral_altura.value()
-    assert rects[1].h_mm == bastidor_rects[1].h_mm == panel.n_bastidor_lateral_altura.value()
+    assert rects[0].h_mm == bastidor_rects[0].h_mm - 2.0 * 4.7625
+    assert rects[1].h_mm == bastidor_rects[1].h_mm - 2.0 * 4.7625
     assert rects[0].x0_mm + rects[0].b_mm / 2.0 == -BASTIDOR_LATERAL_DISTANCIA_MM + FRAME_REINFORCEMENT_OFFSET_FROM_BASTIDOR_MM
     assert rects[1].x0_mm + rects[1].b_mm / 2.0 == BASTIDOR_LATERAL_DISTANCIA_MM - FRAME_REINFORCEMENT_OFFSET_FROM_BASTIDOR_MM
     assert t == rects[1].b_mm

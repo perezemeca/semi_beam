@@ -10,6 +10,11 @@ from semi_beam.sections.i_section import ISection
 M_ZERO_TOL_KGCM = 1e-9
 
 
+def is_fs_compliant(fs_raw: Optional[float], fs_min: float) -> bool:
+    """Decide cumplimiento con el FS crudo; el redondeo es solo visual."""
+    return fs_raw is not None and float(fs_raw) >= float(fs_min)
+
+
 @dataclass
 class FlexRowResult:
     # geom / propiedades (para mostrar)

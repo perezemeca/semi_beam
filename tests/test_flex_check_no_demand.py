@@ -1,6 +1,8 @@
 import math
 
-from semi_beam.sections.flex_check import M_ZERO_TOL_KGCM, compute_flex_row
+import pytest
+
+from semi_beam.sections.flex_check import M_ZERO_TOL_KGCM, compute_flex_row, is_fs_compliant
 from semi_beam.sections.i_section import ISection
 
 
@@ -54,3 +56,18 @@ def test_compute_flex_row_nonzero_moment_keeps_finite_flex_check():
     assert result.sigma_max_kgcm2 > 0.0
     assert result.Wreq_cm3 > 0.0
     assert result.govern_side == "TOP"
+
+
+@pytest.mark.parametrize(
+    ("fs_raw", "expected"),
+    [
+        (2.9 - 1e-9, False),
+        (2.9, True),
+        (2.9 + 1e-9, True),
+        (2.899, False),
+    ],
+)
+def test_fs_compliance_uses_unrounded_value_at_boundary(fs_raw, expected):
+    assert is_fs_compliant(fs_raw, 2.9) is expected
+    if fs_raw == 2.899:
+        assert f"{fs_raw:.2f}" == "2.90"

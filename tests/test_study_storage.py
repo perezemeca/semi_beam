@@ -193,6 +193,8 @@ def test_section_panel_governs_by_component_when_all_reinforcements_are_active()
     checks = card["component_checks"]
     governing = card["governing_component"]
     fs_cell = float(panel.tbl.item(0, panel.COL_FS).text())
+    wdisp_cell = float(panel.tbl.item(0, panel.COL_WCRIT).text())
+    wnec_cell = float(panel.tbl.item(0, panel.COL_WREQ).text())
 
     components = {(row["component"], row["material"]) for row in checks}
     expected_min_fs = min(float(row["fs"]) for row in checks if row["fs"] is not None)
@@ -203,6 +205,55 @@ def test_section_panel_governs_by_component_when_all_reinforcements_are_active()
     assert governing is not None
     assert abs(float(governing["fs"]) - expected_min_fs) < 1e-9
     assert abs(fs_cell - expected_min_fs) < 0.02
+    assert abs(wdisp_cell - float(governing["wdisp_cm3"])) < 0.01
+    assert abs(wnec_cell - float(governing["wreq_cm3"])) < 0.01
+    assert abs(float(governing["wdisp_cm3"]) / float(governing["wreq_cm3"]) - expected_min_fs) < 1e-9
+    assert str(governing["component"]) in panel.tbl.item(0, panel.COL_WCRIT).toolTip()
+    assert panel.tbl.horizontalHeaderItem(panel.COL_WCRIT).text() == "Wdisp [cm^3]"
+    assert panel.tbl.horizontalHeaderItem(panel.COL_WREQ).text() == "Wnec [cm^3]"
+
+
+def test_section_panel_shows_governing_bastidor_wdisp_and_wnec_pair():
+    _app()
+    panel = SectionCheckPanel()
+    panel.set_moment_provider(lambda _x_mm: 3536790.0)
+    panel.chk_bastidor_lateral.setChecked(True)
+    panel.tbl.item(0, panel.COL_X).setText("5000")
+    panel.tbl.item(0, panel.COL_HWEB).setText("450")
+
+    panel._recompute_all()
+    card = panel._collect_section_export_cards()[0]
+    governing = card["governing_component"]
+
+    assert governing["component"] == "Bastidor lateral"
+    assert governing["material"] == "SAE1010"
+    assert abs(float(governing["wreq_cm3"]) - 1926.8925066) < 1e-6
+    assert abs(float(governing["wdisp_cm3"]) - 2357.8415624) < 1e-6
+    assert abs(float(governing["fs"]) - 1.2236497648) < 1e-9
+    assert panel.tbl.item(0, panel.COL_WREQ).text() == "1926.89"
+    assert panel.tbl.item(0, panel.COL_WCRIT).text() == "2357.84"
+    assert abs(float(governing["wdisp_cm3"]) / float(governing["wreq_cm3"]) - float(governing["fs"])) < 1e-12
+
+
+def test_section_panel_homogeneous_f36_keeps_historical_wnec_formula():
+    _app()
+    panel = SectionCheckPanel()
+    moment_kgcm = 3536790.0
+    panel.set_moment_provider(lambda _x_mm: moment_kgcm)
+    for combo in (panel.cmb_mat_top, panel.cmb_mat_bot, panel.cmb_mat_web):
+        combo.setCurrentIndex(combo.findData("F36"))
+    panel.tbl.item(0, panel.COL_X).setText("5000")
+    panel.tbl.item(0, panel.COL_HWEB).setText("450")
+
+    panel._recompute_all()
+    card = panel._collect_section_export_cards()[0]
+    governing = card["governing_component"]
+    expected_wnec = moment_kgcm / float(governing["sigma_adm_kgcm2"])
+
+    assert {row["material"] for row in card["component_checks"]} == {"F36"}
+    assert abs(float(governing["wreq_cm3"]) - expected_wnec) < 1e-9
+    assert abs(float(panel.tbl.item(0, panel.COL_WREQ).text()) - expected_wnec) < 0.01
+    assert abs(float(governing["wdisp_cm3"]) / expected_wnec - float(governing["fs"])) < 1e-12
 
 
 def test_section_panel_exports_verification_report(tmp_path):

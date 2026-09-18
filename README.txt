@@ -12,6 +12,10 @@ Incluye:
 - Guardado/carga de estudios .sbeam.
 - Exportacion JPG y memoria DOCX.
 
+Documentacion tecnica:
+- docs/modelo_estructural.md: modelo mecanico, unidades, componentes, Wnec/Wdisp, taper, flecha e hipotesis.
+- docs/validacion.md: suite vigente, benchmarks Bitren y casos geometricos auditados.
+
 Pestanas
 - Acoplado, Semirremolque y Bitren usan el flujo principal de unidad.
 - Calculo y verificacion es una pestana independiente y conserva su flujo propio.
@@ -83,6 +87,8 @@ Tests:
 .\.venv\Scripts\python.exe -m pytest -p no:cacheprovider -q
 ```
 
+Estado de cierre verificado: 174 pruebas aprobadas.
+
 Smoke check:
 ```powershell
 .\.venv\Scripts\python.exe scripts\smoke_check.py
@@ -90,8 +96,11 @@ Smoke check:
 
 Build:
 ```powershell
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean .\calculeitor.spec
+.\.venv\Scripts\Activate.ps1
+python -m PyInstaller .\calculeitor.spec --noconfirm --clean
 ```
+
+Salida esperada: dist\Calculeitor.exe
 
 RTK:
 ```powershell

@@ -51,7 +51,7 @@ def check_sections(
     p = section.props_mm()
     Ix_mm4_single = float(p["Ix_mm4"])
     ybar_mm = float(p["ybar_mm"])
-    Wd_mm3_single = float(p["Wd_mm3"])
+    Wd_mm3_single = float(p["Wcrit_mm3"])
 
     # ✅ total (dos vigas)
     Ix_mm4 = Ix_mm4_single * float(n_beams)

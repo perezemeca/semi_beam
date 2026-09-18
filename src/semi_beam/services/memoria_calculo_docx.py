@@ -8,6 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as _xml_escape
 
 from semi_beam.services.docx_spanish import localize_docx_to_spanish_ar, normalize_spanish_text
+from semi_beam.sections.flex_check import is_fs_compliant
 
 try:
     from docx import Document
@@ -391,7 +392,7 @@ def _add_theory_section(doc) -> None:
         "y/o una placa de piso centrada sobre la cara superior. Si se activa el chapón inferior, "
         "se suma como placa de refuerzo SAE 1010 solo en las estaciones ubicadas entre el inicio "
         "del largo carrozable y el largo de chapón ingresado por el usuario. El análisis es elástico lineal y considera flexión "
-        "simple en el eje fuerte de la sección.",
+        "simple en el eje fuerte de la sección. Todos los elementos incluidos se consideran solidarios y comparten un eje neutro común.",
         font_size=9,
         color="111827",
         spacing_after_pt=4,
@@ -399,9 +400,10 @@ def _add_theory_section(doc) -> None:
     _add_paragraph(doc, "Metodología aplicada:", bold=True, font_size=9.5, color="334155", spacing_after_pt=2)
     for bullet in [
         "Se determina la geometría total, el eje neutro y el momento de inercia mediante el teorema de ejes paralelos.",
-        "Para n vigas iguales en paralelo se adopta I_x,total = n · I_x,1 viga.",
+        "Para n vigas iguales en paralelo se adopta I_x,total = n · I_x,1 viga y se verifica el momento total contra la capacidad total.",
         "La demanda resistente se obtiene a partir del momento flector actuante en cada sección evaluada.",
-        "Se verifican flexión, cortante y flecha con el menor factor de seguridad como condición gobernante.",
+        "En flexión gobierna el menor FS por componente. Wdisp y Wnec se informan para ese mismo componente y la decisión usa el FS sin redondear.",
+        "El cortante y la flecha se informan con sus criterios propios; no se combinan con el FS gobernante de flexión.",
         "La doble alma se modela como dos chapas de alma simétricas respecto del centro geométrico de la planchuela. La distancia informada corresponde a la separación desde dicho centro hasta la cara interna de cada alma.",
     ]:
         p = doc.add_paragraph(style=None)
@@ -414,14 +416,33 @@ def _add_theory_section(doc) -> None:
         "H = t_inf + h_web + t_sup",
         "y_bar = sum(A_i * y_i) / sum(A_i)",
         "I_x = sum(I_x,i + A_i * d_i^2)",
-        "W_crit = I_x / c_max",
+        "W_disp,i = I_x,total / |y_i|",
+        "W_nec,i = |M| / sigma_adm,i",
         "sigma = M * c / I_x",
         "tau = V * Q / (I_x * t)",
         "sigma_i = M * c_i / I_x,total para cada componente activo",
-        "FS_i = sigma_adm,i / sigma_i ; FS = min(FS_i)",
+        "FS_i = sigma_adm,i / sigma_i = W_disp,i / W_nec,i ; FS = min(FS_i)",
         "v_utilizada = convexidad - v_min ; v_utilizada <= v_adm",
     ]:
         _add_equation_paragraph(doc, eq)
+    _add_paragraph(doc, "Hipótesis y límites del modelo", bold=True, font_size=9.5, color="334155", spacing_after_pt=3)
+    _add_paragraph(
+        doc,
+        "La acción compuesta presupone compatibilidad de deformaciones, transmisión suficiente de esfuerzos, "
+        "ausencia de deslizamiento relativo significativo y materiales con módulos elásticos compatibles. "
+        "La aplicación no transforma la sección para módulos E diferentes ni dimensiona soldaduras, conectores o uniones.",
+        font_size=8.8,
+        color="111827",
+        spacing_after_pt=3,
+    )
+    _add_paragraph(
+        doc,
+        "La verificación no cubre automáticamente pandeo local, pandeo lateral-torsional, fatiga, torsión global, "
+        "concentraciones locales de tensiones ni distribución transversal desigual entre largueros.",
+        font_size=8.8,
+        color="111827",
+        spacing_after_pt=3,
+    )
     doc.add_paragraph("")
 
 
@@ -452,7 +473,7 @@ def _add_component_check_table(doc, checks: Sequence[Dict[str, Any]], fs_require
     for row_idx, check in enumerate(checks, start=1):
         no_flex_demand = bool(check.get("no_flex_demand")) or _is_no_flex_demand_text(check.get("fs"))
         fs = _safe_float(check.get("fs"))
-        ok = fs is not None and fs >= float(fs_required)
+        ok = is_fs_compliant(fs, fs_required)
         material_missing = check.get("sigma_adm_kgcm2") is None
         row_values = [
             str(check.get("component", "-") or "-"),
@@ -525,7 +546,7 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
         kv_rows.extend(
             [
                 ("Piso", "Incluido"),
-                ("Piso estructural", "Sí, soldado a la estructura"),
+                ("Piso estructural", "Sí, por hipótesis del modelo; se supone soldado a la estructura"),
                 ("Material piso", str(card.get("material_piso", "-") or "-")),
                 ("Espesor piso", f"{_fmt_num(card.get('espesor_piso'), 4)} mm"),
                 ("Ancho piso [mm]", f"{_fmt_num(_piso_width_mm(card), 2)} mm"),
@@ -557,8 +578,8 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
             f"Jx = {table_values.get('Jx_cm4') or '-'} cm^4 | "
             f"y_bar = {table_values.get('ybar_cm') or '-'} cm | "
             f"cmax = {table_values.get('cmax_cm') or '-'} cm | "
-            f"Wcrit = {table_values.get('Wcrit_cm3') or '-'} cm^3 | "
-            f"Wreq = {table_values.get('Wreq_cm3') or '-'} cm^3 | "
+            f"Wdisp = {table_values.get('Wdisp_cm3') or table_values.get('Wcrit_cm3') or '-'} cm^3 | "
+            f"Wnec = {table_values.get('Wnec_cm3') or table_values.get('Wreq_cm3') or '-'} cm^3 | "
             f"sigma_max = {table_values.get('sigma_max_kgcm2') or '-'} kg/cm^2"
         )
         _add_paragraph(doc, table_summary, font_size=8.8, color="111827", spacing_after_pt=2)
@@ -592,7 +613,8 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
     elif card.get("piso_included"):
         optional_status.append(
             "Piso: Incluido en la sección resistente. "
-            "El piso se considera estructural cuando está incluido, debido a su vinculación soldada con la estructura. "
+            "El piso se considera estructural cuando está incluido por la hipótesis de que permanece soldado a la estructura; "
+            "la aplicación no dimensiona ni valida esa unión. "
             f"Material: {str(card.get('material_piso', '-') or '-')}, "
             f"espesor: {_fmt_num(card.get('espesor_piso'), 4)} mm, "
             f"ancho: {_fmt_num(_piso_width_mm(card), 2)} mm."
@@ -714,7 +736,7 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
             f"H_comp = {_fmt_num(card.get('h_total_mm'), 2)} mm",
             f"y_bar = sum(A_i * y_i) / sum(A_i) = {_fmt_num(card.get('ybar_cm'), 4)} cm",
             f"I_x,seccion compuesta = sum(I_x,i + A_i * d_i^2) = {_fmt_num(card.get('ix_total_cm4'), 4)} cm^4",
-            f"W_crit = I_x,seccion compuesta / c_max = {_fmt_num(card.get('wcrit_cm3'), 4)} cm^3",
+            f"W_disp = I_x,seccion compuesta / |y_gob| = {_fmt_num(card.get('wdisp_cm3', card.get('wcrit_cm3')), 4)} cm^3",
         ]
     else:
         equations = [
@@ -722,7 +744,7 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
             f"y_bar = sum(A_i * y_i) / sum(A_i) = {_fmt_num(card.get('ybar_cm'), 4)} cm",
             f"I_x,1 viga = {_fmt_num(card.get('ix_single_cm4'), 4)} cm^4",
             f"I_x,total = n * I_x,1 viga = {_fmt_num(card.get('ix_total_cm4'), 4)} cm^4",
-            f"W_crit = I_x,total / c_max = {_fmt_num(card.get('wcrit_cm3'), 4)} cm^3",
+            f"W_disp = I_x,total / |y_gob| = {_fmt_num(card.get('wdisp_cm3', card.get('wcrit_cm3')), 4)} cm^3",
         ]
     for eq in equations:
         _add_equation_paragraph(doc, eq)
@@ -733,30 +755,30 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
         result_fs = _safe_float(governing_component.get("fs"))
         if result_fs is None:
             result_fs = _safe_float(getattr(card.get("result"), "FS", None))
-        result_wreq = _safe_float(getattr(card.get("result"), "Wreq_cm3", None))
+        result_wnec = _safe_float(card.get("wnec_cm3"))
+        if result_wnec is None:
+            result_wnec = _safe_float(getattr(card.get("result"), "Wreq_cm3", None))
         if result_fs is None:
             fs_values = [v for v in (_safe_float(card.get("fs_top")), _safe_float(card.get("fs_bot"))) if v is not None]
             result_fs = min(fs_values) if fs_values else 0.0
-        wreq_values = [_safe_float(row.get("wreq_cm3")) for row in component_checks if isinstance(row, dict)]
-        wreq_values = [v for v in wreq_values if v is not None]
-        if wreq_values:
-            result_wreq = max(wreq_values)
-        elif result_wreq is None:
+        if governing_component.get("wreq_cm3") is not None:
+            result_wnec = _safe_float(governing_component.get("wreq_cm3"))
+        elif result_wnec is None:
             wreq_values = [v for v in (_safe_float(card.get("wreq_top_cm3")), _safe_float(card.get("wreq_bot_cm3"))) if v is not None]
-            result_wreq = max(wreq_values) if wreq_values else 0.0
+            result_wnec = max(wreq_values) if wreq_values else 0.0
         if no_flex_demand:
             result_fs = math.inf
-            result_wreq = 0.0
+            result_wnec = 0.0
         for eq in [
             f"sigma_sup = M * c_sup / I_x,total = {_fmt_num(card.get('sigma_top_kgcm2'), 4)} kg/cm^2",
             f"sigma_inf = M * c_inf / I_x,total = {_fmt_num(card.get('sigma_bot_kgcm2'), 4)} kg/cm^2",
             "sigma_i = M * c_i / I_x,total para cada componente",
-            f"W_req = {_fmt_num(result_wreq, 4)} cm^3",
+            f"W_nec = {_fmt_num(result_wnec, 4)} cm^3",
             f"FS = {FLEX_NO_DEMAND_TEXT if no_flex_demand else _fmt_num(result_fs, 4)}",
         ]:
             _add_equation_paragraph(doc, eq)
         _add_component_check_table(doc, component_checks, fs_required)
-        compliance = True if no_flex_demand else float(result_fs or 0.0) >= float(fs_required)
+        compliance = True if no_flex_demand else is_fs_compliant(result_fs, fs_required)
         gov_text = ""
         if governing_component:
             gov_text = (
@@ -966,8 +988,8 @@ def _verification_from_legacy_inputs(
         "Jx [cm^4]",
         "ȳ [cm]",
         "c_max [cm]",
-        "Wcrit [cm^3]",
-        "Wreq [cm^3]",
+        "Wdisp [cm^3]",
+        "Wnec [cm^3]",
         "σmax [kg/cm²]",
     ]
     rows: List[List[str]] = []
@@ -976,7 +998,7 @@ def _verification_from_legacy_inputs(
     fs_required = float(seccion.fs_min) if seccion is not None else 0.0
     n_beams = int(seccion.n_vigas) if seccion is not None else 1
     for idx, row in enumerate(list(extras.get("flex_rows", []))):
-        fs = _safe_float(row.get("FS")) or 0.0
+        fs = _safe_float(row.get("FS_raw", row.get("FS"))) or 0.0
         sec = str(row.get("sec") or idx + 1)
         rows.append(
             [
@@ -994,7 +1016,7 @@ def _verification_from_legacy_inputs(
                 _fmt_num(row.get("sigma_max", 0.0), 2),
             ]
         )
-        row_ok.append(bool(fs_required <= 0.0 or fs >= fs_required))
+        row_ok.append(bool(fs_required <= 0.0 or is_fs_compliant(fs, fs_required)))
         cards.append(
             {
                 "sec": sec,
