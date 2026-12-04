@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from semi_beam.ui.number_presentation import ceil_text, integer_axes
+
 from typing import Optional, Tuple, List, Set
 import numpy as np
+from semi_beam.engine.variable_ei import VariableEIResult
 
 from semi_beam.view.label_placement import annotate_smart
 
@@ -9,12 +12,8 @@ from semi_beam.view.label_placement import annotate_smart
 # -------------------------
 # Helpers formato
 # -------------------------
-def _fmt_plain(v: float, decimals: int = 2) -> str:
-    """Formato fijo (sin notación científica) y recorte de ceros."""
-    s = f"{float(v):.{decimals}f}"
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    return s
+def _fmt_plain(v, decimals=2):
+    return ceil_text(v)
 
 
 def _clamp(v: float, lo: float, hi: float) -> float:
@@ -167,6 +166,7 @@ def _annotate_curve_extrema(
 # -------------------------
 def render_shear(ax, diag, y_zoom: float = 1.0, xlim: Optional[Tuple[float, float]] = None):
     ax.clear()
+    integer_axes(ax)
     ax._smart_label_bboxes = []
     x, V, _ = diag.sample(n_per_segment=80)
 
@@ -201,6 +201,7 @@ def render_shear(ax, diag, y_zoom: float = 1.0, xlim: Optional[Tuple[float, floa
 
 def render_moment(ax, diag, y_zoom: float = 1.0, xlim: Optional[Tuple[float, float]] = None):
     ax.clear()
+    integer_axes(ax)
     ax._smart_label_bboxes = []
     x, _, M = diag.sample(n_per_segment=80)
 
@@ -238,7 +239,19 @@ def render_moment(ax, diag, y_zoom: float = 1.0, xlim: Optional[Tuple[float, flo
 
 def render_deflection(ax, result, y_zoom: float = 1.0, xlim: Optional[Tuple[float, float]] = None):
     ax.clear()
+    integer_axes(ax)
     ax._smart_label_bboxes = []
+    if isinstance(result, VariableEIResult):
+        x, v = result.elastic.x_mm, result.elastic.v_mm
+        line = ax.plot(x, v, label="v_elástica(x)", color="#145DA0", linewidth=1.8)[0]
+        ax.axhline(0.0, linewidth=1.0, color="#555555")
+        ax.set_xlim(*(xlim if xlim is not None else (float(x[0]), float(x[-1]))))
+        bound = max(float(np.max(np.abs(v))), 1e-9) * 1.2 * y_zoom
+        ax.set_ylim(-bound, bound)
+        ax.set(xlabel="x [mm]", ylabel="v elástica [mm]", title="Deformación elástica — EI variable")
+        ax.grid(True, alpha=0.25)
+        ax.legend(loc="best", fontsize=8)
+        return line
     x = np.asarray(result.x_mm, dtype=float)
     v_total = np.asarray(result.v_total_mm, dtype=float)
     v_pre = np.asarray(result.v_precamber_mm, dtype=float)

@@ -14,6 +14,7 @@ from reportlab.platypus import Image, PageBreak, Paragraph, SimpleDocTemplate, S
 
 # Nota: este módulo NO depende de Qt. Acepta paths a imágenes ya generadas
 # (FBD, V, M y tabla de secciones) y datos pre-calculados desde el motor/UI.
+API_CONTRACT = "Prepared PDF report; x mm, q kgf/mm, V kgf, M kgf.cm; no mechanical or material verification"
 
 
 @dataclass(frozen=True)

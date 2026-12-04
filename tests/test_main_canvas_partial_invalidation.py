@@ -123,7 +123,9 @@ def test_section_geometry_only_rerenders_deflection_and_preserves_other_axes(mon
 
     assert calls == {"plot": 0, "fbd": 0, "v": 0, "m": 0, "deflection": 1}
     assert len(section_checks) == 1
-    assert len(draws) == 1
+    # F03 scope: one immediate withdrawal paint, then one coalesced current
+    # field paint. The expensive render/section calculation still runs once.
+    assert len(draws) == 2
     assert tuple(_artist_ids(ax) for ax in (window.ax_fbd, window.ax_V, window.ax_M)) == preserved
     assert not np.allclose(np.asarray(window.ax_defl.lines[0].get_ydata(), dtype=float), initial_deflection)
     assert window._diagram_hover is hover
@@ -261,11 +263,6 @@ def test_load_and_global_geometry_changes_still_request_full_replot(monkeypatch)
 def test_all_section_geometry_controls_use_partial_refresh(monkeypatch):
     _app_instance, window, tab = _prepare()
     panel = tab.section_panel
-    panel.tbl.blockSignals(True)
-    try:
-        panel.tbl.item(0, panel.COL_DOUBLE_WEB_OFFSET).setText("20")
-    finally:
-        panel.tbl.blockSignals(False)
     partial_calls = []
     full_calls = []
     original_partial = window._refresh_deflection_only
@@ -286,7 +283,7 @@ def test_all_section_geometry_controls_use_partial_refresh(monkeypatch):
         lambda: panel._tweb_widgets[0].setCurrentIndex(
             (panel._tweb_widgets[0].currentIndex() + 1) % panel._tweb_widgets[0].count()
         ),
-        lambda: panel._double_web_widgets[0].setChecked(not panel._double_web_widgets[0].isChecked()),
+        lambda: panel._web_count_widgets[0].setValue(3),
         lambda: panel.chk_piso.setChecked(not panel.chk_piso.isChecked()),
         lambda: panel.chk_chapon.setChecked(not panel.chk_chapon.isChecked()),
         lambda: panel.chk_frame_reinforcement.setChecked(not panel.chk_frame_reinforcement.isChecked()),

@@ -139,8 +139,7 @@ def test_chapon_profile_has_exact_local_limits_even_without_boundary_rows(panel,
 
 
 def test_double_web_profile_changes_at_station_without_artificial_taper(panel):
-    panel._double_web_widgets[0].setChecked(True)
-    panel.tbl.item(0, panel.COL_DOUBLE_WEB_OFFSET).setText("20")
+    panel._web_count_widgets[0].setValue(2)
     reinforced = 538275806.5213333
     plain = 441835181.52133334
     x = [1000.0, 2000.0, 2999.999, 3000.0, 3000.001, 4000.0]
@@ -152,10 +151,9 @@ def test_double_web_profile_changes_at_station_without_artificial_taper(panel):
 def test_chapon_and_double_web_keep_separate_termination_stations(panel):
     panel.chk_chapon.setChecked(True)
     panel.n_chapon_length.setValue(2000.0)
-    panel._double_web_widgets[0].setChecked(True)
-    panel.tbl.item(0, panel.COL_DOUBLE_WEB_OFFSET).setText("20")
+    panel._web_count_widgets[0].setValue(2)
     both = panel._make_section(450.0, 0.25, station_mm=1000.0,
-                               double_web_enabled=True, double_web_inner_face_offset_mm=20.0)
+                               web_count=2,)
     both_i = both.props_mm()["Ix_mm4"]
     assert panel.build_inertia_profile_mm4([1000, 1999.999, 2000.001, 2999.999, 3000]) == pytest.approx(
         [both_i, both_i, 538275806.5213333, 538275806.5213333, 441835181.52133334]
@@ -169,7 +167,7 @@ def _symmetric_twin_i(h, tw_mm, double_web=False):
 
 
 @pytest.mark.parametrize("end_thickness", ["1/4", "3/16"])
-def test_taper_interpolates_dimensions_and_recalculates_inertia(panel, end_thickness, monkeypatch):
+def test_taper_interpolates_dimensions_and_recalculates_inertia(panel, end_thickness):
     panel.tbl.item(1, panel.COL_HWEB).setText("300")
     panel._tweb_widgets[1].setCurrentIndex(panel._tweb_widgets[1].findData(end_thickness))
     end_tw = 6.35 if end_thickness == "1/4" else 4.7625
@@ -177,20 +175,12 @@ def test_taper_interpolates_dimensions_and_recalculates_inertia(panel, end_thick
     h = np.linspace(450.0, 300.0, 21)
     tw = np.linspace(6.35, end_tw, 21)
     expected = _symmetric_twin_i(h, tw)
-    sections = {}
-    original = panel._make_section
-
-    def capture(h_web_mm, t_web_in, **kwargs):
-        section = original(h_web_mm, t_web_in, **kwargs)
-        sections[kwargs["station_mm"]] = section
-        return section
-
-    monkeypatch.setattr(panel, "_make_section", capture)
+    profile = panel.section_profile_snapshot()
     actual = panel.build_inertia_profile_mm4(xs)
     np.testing.assert_allclose(actual, expected, rtol=1e-12)
     # Reject interpolation of I itself, including at the interval midpoint.
     assert actual[10] != pytest.approx((expected[0] + expected[-1]) / 2.0, rel=1e-4)
-    middle = sections[2000.0]
+    middle = profile.section_at(2000.0)
     rects = panel._base_component_rects(middle)
     assert 2 * sum(r.area_mm2 for r in rects) == pytest.approx(2 * (2 * 127 * 12.7 + tw[10] * 375))
     assert middle.props_mm()["ybar_global_mm"] == pytest.approx((375 + 2 * 12.7) / 2)
@@ -272,22 +262,14 @@ def test_double_web_activation_jumps_while_base_dimensions_taper(panel, enabled_
     assert abs(actual[1] - actual[2]) > 1e7
 
 
-def test_double_web_offset_tapers_only_between_active_stations(panel, monkeypatch):
+def test_legacy_double_web_offsets_normalize_to_fixed_gap_between_stations(panel):
     panel.import_state({"rows": [
         {"x_mm": "1000", "h_web_mm": "450", "t_web_in": "1/4",
          "double_web_enabled": True, "double_web_inner_face_offset_mm": 20.0},
         {"x_mm": "3000", "h_web_mm": "300", "t_web_in": "3/16",
          "double_web_enabled": True, "double_web_inner_face_offset_mm": 40.0},
     ]})
-    sections = {}
-    original = panel._make_section
-
-    def capture(h_web_mm, t_web_in, **kwargs):
-        section = original(h_web_mm, t_web_in, **kwargs)
-        sections[kwargs["station_mm"]] = section
-        return section
-
-    monkeypatch.setattr(panel, "_make_section", capture)
+    profile = panel.section_profile_snapshot()
     panel.build_inertia_profile_mm4([2000])
-    webs = [r for r in sections[2000].rects if r.label.startswith("viga_izq_alma")]
-    assert webs[1].x0_mm - webs[0].x0_mm - webs[0].b_mm == pytest.approx(60.0)
+    webs = [r for r in profile.section_at(2000).rects if r.label.startswith("viga_izq_alma")]
+    assert webs[1].x0_mm - webs[0].x0_mm - webs[0].b_mm == pytest.approx(90.0)

@@ -60,4 +60,4 @@ def test_nearest_point_ignores_non_finite_values():
 
 def test_format_number_uses_spanish_style_separators():
     assert _format_number(7800, 0) == "7.800"
-    assert _format_number(-18.4, 1) == "-18,4"
+    assert _format_number(-18.4, 1) == "-18"

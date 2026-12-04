@@ -1,4 +1,5 @@
 import os
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -25,24 +26,23 @@ def _app():
 def test_normalize_decimal_text_accepts_common_user_inputs():
     assert normalize_decimal_text("12.5") == "12.5"
     assert normalize_decimal_text("12,5") == "12.5"
-    assert normalize_decimal_text("50,,,,,,,,,,,,,,,,3") == "50.3"
-    assert normalize_decimal_text("459....................8") == "459.8"
-    assert normalize_decimal_text("12,,..,,5") == "12.5"
-    assert normalize_decimal_text("abc12,5mm") == "12.5"
-    assert normalize_decimal_text("--12,5", allow_negative=True) == "-12.5"
-    assert normalize_decimal_text("--12,5", allow_negative=False) == "12.5"
-    assert normalize_decimal_text("-1200", allow_negative=False) == "1200"
-    assert normalize_decimal_text("--1200,5", allow_negative=False) == "1200.5"
+    # F09 policy replaces destructive cleanup with preservation and rejection.
+    for raw in ("50,,,,,,,,,,,,,,,,3", "459....................8", "12,,..,,5",
+                "abc12,5mm", "--12,5", "--1200,5"):
+        assert normalize_decimal_text(raw) == raw
+        assert normalize_decimal_text(raw, allow_negative=False) == raw
+    assert normalize_decimal_text("-1200", allow_negative=False) == "-1200"
     assert normalize_decimal_text("-1200", allow_negative=True) == "-1200"
     assert normalize_decimal_text("1200,5") == "1200.5"
-    assert normalize_decimal_text("1200,,,,5") == "1200.5"
+    assert normalize_decimal_text("1200,,,,5") == "1200,,,,5"
 
 
-def test_parse_user_float_accepts_comma_dot_and_repeated_separators():
+def test_parse_user_float_accepts_comma_dot_but_rejects_repeated_separators():
     assert parse_user_float("12.5") == 12.5
     assert parse_user_float("12,5") == 12.5
-    assert parse_user_float("50,,,,3") == 50.3
-    assert parse_user_float("459....8") == 459.8
+    for text in ("50,,,,3", "459....8"):
+        with pytest.raises(ValueError):
+            parse_user_float(text)
     assert parse_user_float("-3,25") == -3.25
 
 
@@ -55,9 +55,9 @@ def test_line_edit_normalizer_keeps_useful_partial_text():
         ("-", "-"),
         ("12.", "12."),
         ("12,", "12."),
-        ("50,,,,,,,,3", "50.3"),
-        ("459................8", "459.8"),
-        ("12,,..,,5", "12.5"),
+        ("50,,,,,,,,3", "50,,,,,,,,3"),
+        ("459................8", "459................8"),
+        ("12,,..,,5", "12,,..,,5"),
     ):
         line.setText(raw)
         line.setCursorPosition(len(raw))
@@ -65,17 +65,16 @@ def test_line_edit_normalizer_keeps_useful_partial_text():
         assert line.text() == expected
 
 
-def test_section_verifier_accepts_comma_decimal_inputs_without_clearing_inputs():
+def test_section_verifier_retains_programmatic_decimal_values_without_clearing_inputs():
     _app()
     panel = SectionCheckPanel()
     panel.set_moment_provider(lambda _x_mm: 125000.0)
     panel.chk_piso.setChecked(True)
-    panel.n_piso_width.lineEdit().setText("2430,5")
+    panel.n_piso_width.setValue(2430.5)
     panel.n_piso_width.interpretText()
-    panel._double_web_widgets[0].setChecked(True)
+    panel._web_count_widgets[0].setValue(2)
     panel.tbl.item(0, panel.COL_X).setText("1000,5")
     panel.tbl.item(0, panel.COL_HWEB).setText("450,5")
-    panel.tbl.item(0, panel.COL_DOUBLE_WEB_OFFSET).setText("20,5")
 
     panel._recompute_all()
     panel.refresh_results_from_context()
@@ -84,7 +83,7 @@ def test_section_verifier_accepts_comma_decimal_inputs_without_clearing_inputs()
     assert panel.n_piso_width.value() == 2430.5
     assert panel.tbl.item(0, panel.COL_X).text() == "1000,5"
     assert panel.tbl.item(0, panel.COL_HWEB).text() == "450,5"
-    assert panel.tbl.item(0, panel.COL_DOUBLE_WEB_OFFSET).text() == "20,5"
+    assert panel._web_count_widgets[0].value() == 2
     assert panel.tbl.item(0, panel.COL_FS).text() == ""
     panel._recompute_all()
     assert panel.tbl.item(0, panel.COL_FS).text()
@@ -135,17 +134,19 @@ def _paste_into_spinbox(sp, text: str) -> str:
     return line_edit.text()
 
 
-def test_non_negative_kingpin_and_front_train_inputs_strip_minus_sign():
+def test_non_negative_kingpin_and_front_train_inputs_retain_invalid_text():
     _app()
     semi = UnitTab("Semirremolque")
     acoplado = UnitTab("Acoplado", is_acoplado=True)
 
-    assert _paste_into_spinbox(semi.x_front_or_kp, "--1200,5") == "1200.5"
-    assert _paste_into_spinbox(acoplado.x_front_or_kp, "-1200") == "1200"
-    assert _paste_into_spinbox(semi.x_front_or_kp, "1200,,,,5") == "1200.5"
+    assert _paste_into_spinbox(semi.x_front_or_kp, "--1200,5") == "--1200,5"
+    assert _paste_into_spinbox(acoplado.x_front_or_kp, "-1200") == "-1200"
+    assert _paste_into_spinbox(semi.x_front_or_kp, "1200,,,,5") == "1200,,,,5"
+    assert semi.x_front_or_kp.input_value() is None
+    assert acoplado.x_front_or_kp.input_value() is None
 
 
-def test_non_negative_editable_reaction_inputs_strip_minus_sign():
+def test_non_negative_editable_reaction_inputs_reject_attached_text():
     _app()
     bitren = UnitTab("Bitren", is_bitren=True)
 
@@ -156,5 +157,5 @@ def test_non_negative_editable_reaction_inputs_strip_minus_sign():
         bitren.Rp2,
     ):
         text = _paste_into_spinbox(spin, "abc-1200,5")
-        assert text == "1200.5"
-        assert "-" not in text
+        assert text == "abc-1200,5"
+        assert spin.input_value() is None

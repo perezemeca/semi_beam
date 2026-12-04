@@ -84,7 +84,9 @@ def solve_equilibrium(case: BeamCase) -> EquilibriumResult:
       ΣM0 = 0  (respecto a x=0)
 
     Direccional:
-      x_d = x_t - 3075 mm (si existe)
+      x_d = x_t - case.directional.offset_mm (si existe).
+      El offset recibido mide del direccional al centro del grupo; la UI
+      convierte previamente la entrada referida al segundo eje.
     """
     L = float(case.beam.L_mm)
     notes: List[str] = []

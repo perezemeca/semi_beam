@@ -49,7 +49,7 @@ No versionar `.rtk/`. La base local de RTK debe quedar en `.rtk/history.db`.
 Caveman es un modo opcional para reportes de programación con Codex. No reemplaza RTK: RTK compacta salidas de comandos y Caveman compacta respuestas del agente.
 
 - Uso permitido: solo programación con Codex.
-- Nivel configurado: lite
+- Nivel configurado: full
 - Nivel por defecto: lite.
 
 Reportes compactos:

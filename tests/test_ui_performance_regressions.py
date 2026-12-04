@@ -45,6 +45,9 @@ def test_section_panel_real_edit_recomputes_once_and_reaches_idle():
     QTest.qWait(160)
     assert calls == 1
     assert panel.tbl.item(0, panel.COL_FS).text()
+    # Defined material strengths keep the same timing contract and numeric verdict.
+    assert float(panel.tbl.item(0, panel.COL_FS).text()) > panel.n_min.value()
+    assert panel._row_flex_ok[0] is True
     assert panel.tbl.item(0, panel.COL_FS).background().color().name() == TABLE_OK_BG.lower()
     assert not panel._timer.isActive()
 

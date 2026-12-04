@@ -34,7 +34,7 @@ En el entorno auditado, `rtk pytest -p no:cacheprovider -q` informó `Pytest: No
 | Continuidad dentro del taper | `test_taper_is_continuous_at_interior_points_and_section_stations` |
 | Discontinuidad exacta del chapón | `test_chapon_profile_has_exact_local_limits_even_without_boundary_rows`, `test_chapon_ends_abruptly_inside_taper_with_recomputed_centroid` |
 | Doble alma y cambio discreto | `test_double_web_profile_changes_at_station_without_artificial_taper`, `test_double_web_activation_jumps_while_base_dimensions_taper` |
-| Interpolación de la separación de doble alma | `test_double_web_offset_tapers_only_between_active_stations` |
+| Normalización de separación antigua y cantidad 1–3 | `test_legacy_double_web_offsets_normalize_to_fixed_gap_between_stations`, `tests/test_web_count.py` |
 | Secciones uniformes | `test_uniform_sections_without_local_reinforcements_keep_existing_profile` |
 
 Los benchmarks Bitren de las secciones siguientes se reprodujeron durante esta auditoría con el motor actual. No están codificados como casos de regresión dedicados; por eso se informan como validación histórica reproducible y no como cobertura automatizada.

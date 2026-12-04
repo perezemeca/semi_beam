@@ -3,12 +3,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape as _xml_escape
 
 from semi_beam.services.docx_spanish import localize_docx_to_spanish_ar, normalize_spanish_text
+from semi_beam.services.equivalent_load_description import describe_equivalent_load
+from semi_beam.services.position_presentation import format_position_mm
+from semi_beam.services.transfer_check import TransferCheck
 from semi_beam.sections.flex_check import is_fs_compliant
+from semi_beam.materials.applicability import assess_checks
+from semi_beam.sections.longitudinal_check import summary_lines
+from semi_beam.engine.reaction_admissibility import ReactionAdmissibility, summary_lines as support_summary_lines
 
 try:
     from docx import Document
@@ -60,11 +68,18 @@ class MemoriaCaso:
     descripcion_config: str
     apoyos: List[Tuple[str, str]] = field(default_factory=list)
     cargas: List[Tuple[str, str]] = field(default_factory=list)
+    modo_carga: str = ""
+    capacidades: List[Tuple[str, str]] = field(default_factory=list)
+    reacciones_impuestas: List[Tuple[str, str]] = field(default_factory=list)
+    admissibility: Optional[ReactionAdmissibility] = None
+    transfer_check: Optional[TransferCheck] = None
+    weight_traceability: Tuple[str, ...] = ()
+    position_summary: Tuple[str, ...] = ()
 
 
 @dataclass
 class MemoriaResultados:
-    q_user_kgmm: float
+    q_user_kgmm: Optional[float]
     x_t_mm: float
     x_d_mm: Optional[float]
     residual_Fy: float
@@ -77,6 +92,7 @@ class MemoriaResultados:
     allowable_mm: Optional[float] = None
     deflection_ok: Optional[bool] = None
     i_source: str = ""
+    q_span_mm: Optional[Tuple[float, float]] = None
 
 
 @dataclass
@@ -134,12 +150,12 @@ def _is_no_flex_demand_card(card: Dict[str, Any]) -> bool:
     return _is_no_flex_demand_text((card.get("table_values") or {}).get("FS"))
 
 
-def _is_double_web_error_card(card: Dict[str, Any]) -> bool:
-    if str(card.get("double_web_error") or "").strip():
+def _is_web_geometry_error_card(card: Dict[str, Any]) -> bool:
+    if str(card.get("web_geometry_error") or "").strip():
         return True
-    if "ERR DOBLE ALMA" in _clean_text(card.get("fs_text")).upper():
+    if "ERR ALMA" in _clean_text(card.get("fs_text")).upper():
         return True
-    return "ERR DOBLE ALMA" in _clean_text((card.get("table_values") or {}).get("FS")).upper()
+    return "ERR ALMA" in _clean_text((card.get("table_values") or {}).get("FS")).upper()
 
 
 def _append_omml_equation(paragraph, text: str) -> None:
@@ -330,12 +346,20 @@ def _add_case_summary(
             ("Configuración", caso.descripcion_config),
             ("Largo carrozable", f"{_fmt_num(caso.L_carrozable_mm, 0)} mm"),
             ("Largo de viga", f"{_fmt_num(caso.L_viga_total_mm, 0)} mm"),
-            ("Distancia perno de enganche", f"{_fmt_num(extras.get('dist_perno_mm', 0.0), 0)} mm"),
-            ("Peso 1º eje completo", f"{_fmt_num(extras.get('peso_eje1_kg', 0.0), 2)} kg"),
-            ("Peso 2º eje completo", f"{_fmt_num(extras.get('peso_eje2_kg', 0.0), 2)} kg"),
-            ("Momento flector máximo", f"{_fmt_num(extras.get('mmax_kgcm', 0.0), 2)} kg·cm a {_fmt_num(extras.get('mmax_x_mm', 0.0), 0)} mm"),
+            ("Distancia perno de enganche", f"{format_position_mm(extras.get('dist_perno_mm', 0.0))} mm"),
+            ("Modo de carga", caso.modo_carga or "No especificado"),
+            ("Momento flector máximo", f"{_fmt_num(extras.get('mmax_kgcm', 0.0), 2)} kg·cm a {format_position_mm(extras.get('mmax_x_mm', 0.0))} mm"),
         ],
     )
+    for line in caso.position_summary:
+        _add_paragraph(doc, line)
+    if caso.capacidades:
+        _add_paragraph(doc, "Máximos admisibles de entrada", bold=True, font_size=9.5, color="334155", spacing_after_pt=3)
+        _add_kv_table(doc, [(f"Capacidad admisible {k}", str(v)) for k, v in caso.capacidades])
+    if caso.reacciones_impuestas:
+        _add_paragraph(doc, "Reacciones prescritas para determinar q y posición base del tándem", bold=True, font_size=9.5, color="334155", spacing_after_pt=3)
+        _add_paragraph(doc, "La posición de trabajo puede ser manual. Las reacciones vigentes son las indicadas en Apoyos y reacciones; mover el grupo o conmutar el levante conserva q y su tramo.")
+        _add_kv_table(doc, [(f"Reacción prescrita {k}", str(v)) for k, v in caso.reacciones_impuestas])
     if caso.apoyos:
         _add_paragraph(doc, "Apoyos y reacciones", bold=True, font_size=9.5, color="334155", spacing_after_pt=3)
         _add_kv_table(doc, [(str(k), str(v)) for k, v in caso.apoyos])
@@ -344,9 +368,10 @@ def _add_case_summary(
         _add_kv_table(doc, [(str(k), str(v)) for k, v in caso.cargas])
     if resultados is not None:
         rows = [
-            ("Carga distribuida resuelta q", f"{_fmt_num(resultados.q_user_kgmm, 6)} kg/mm"),
-            ("x_t", f"{_fmt_num(resultados.x_t_mm, 0)} mm"),
-            ("x_d", "-" if resultados.x_d_mm is None else f"{_fmt_num(resultados.x_d_mm, 0)} mm"),
+            ("Carga distribuida equivalente automática q", describe_equivalent_load(
+                resultados.q_user_kgmm, resultados.q_span_mm, _fmt_num)),
+            ("x_t", f"{format_position_mm(resultados.x_t_mm)} mm"),
+            ("x_d", "-" if resultados.x_d_mm is None else f"{format_position_mm(resultados.x_d_mm)} mm"),
             ("Residual ΣFy", _fmt_num(resultados.residual_Fy, 6)),
             ("Residual ΣM0", _fmt_num(resultados.residual_M0, 6)),
         ]
@@ -365,14 +390,14 @@ def _add_case_summary(
         _add_kv_table(doc, [(str(k), str(v)) for k, v in rows if str(v or "").strip()])
 
 
-def _add_global_images(doc, imagenes: Dict[str, str]) -> None:
+def _add_global_images(doc, imagenes: Dict[str, str], *, elastic_only: bool = False) -> None:
     ordered = [
         ("fbd", "Diagrama de cuerpo libre"),
         ("v", "Diagrama de corte V(x)"),
         ("m", "Diagrama de momento M(x)"),
-        ("deflection", "Deformada"),
-        ("stab_long", "Estabilidad longitudinal"),
-        ("stab_lat", "Estabilidad lateral"),
+        ("deflection", "Deformación elástica — EI variable" if elastic_only else "Deformada total: desplazamiento elástico + precurvatura"),
+        ("stab_long", "Estabilidad longitudinal: no evaluada (esquema)"),
+        ("stab_lat", "Estabilidad lateral: no evaluada (esquema)"),
         ("secciones", "Tabla de secciones"),
     ]
     inserted = False
@@ -382,7 +407,7 @@ def _add_global_images(doc, imagenes: Dict[str, str]) -> None:
         doc.add_page_break()
 
 
-def _add_theory_section(doc) -> None:
+def _add_theory_section(doc, *, elastic_only: bool = False, deflection_unavailable: bool = False) -> None:
     _add_paragraph(doc, "1. Base teórica y metodología aplicada", bold=True, font_size=12, color="1F3A5F", spacing_after_pt=4)
     _add_paragraph(
         doc,
@@ -422,9 +447,12 @@ def _add_theory_section(doc) -> None:
         "tau = V * Q / (I_x * t)",
         "sigma_i = M * c_i / I_x,total para cada componente activo",
         "FS_i = sigma_adm,i / sigma_i = W_disp,i / W_nec,i ; FS = min(FS_i)",
-        "v_utilizada = convexidad - v_min ; v_utilizada <= v_adm",
+        (None if deflection_unavailable else
+         "v''(x) = M(x) / EI(x); compatibilidad en los tres apoyos; sin límite de flecha adoptado"
+         if elastic_only else "v_utilizada = convexidad - v_min ; v_utilizada <= v_adm"),
     ]:
-        _add_equation_paragraph(doc, eq)
+        if eq is not None:
+            _add_equation_paragraph(doc, eq)
     _add_paragraph(doc, "Hipótesis y límites del modelo", bold=True, font_size=9.5, color="334155", spacing_after_pt=3)
     _add_paragraph(
         doc,
@@ -475,6 +503,8 @@ def _add_component_check_table(doc, checks: Sequence[Dict[str, Any]], fs_require
         fs = _safe_float(check.get("fs"))
         ok = is_fs_compliant(fs, fs_required)
         material_missing = check.get("sigma_adm_kgcm2") is None
+        assessed = assess_checks([check], fs_required) if "accredited" in check else None
+        fs_label = FLEX_NO_DEMAND_TEXT if no_flex_demand else ("-" if fs is None else _fmt_num(fs, 3))
         row_values = [
             str(check.get("component", "-") or "-"),
             str(check.get("material", "-") or "-"),
@@ -483,14 +513,15 @@ def _add_component_check_table(doc, checks: Sequence[Dict[str, Any]], fs_require
             _fmt_num(check.get("cmax_cm"), 3),
             _fmt_num(check.get("sigma_calc_kgcm2"), 2),
             "-" if check.get("sigma_adm_kgcm2") is None else _fmt_num(check.get("sigma_adm_kgcm2"), 2),
-            FLEX_NO_DEMAND_TEXT if no_flex_demand else ("-" if fs is None else _fmt_num(fs, 3)),
-            FLEX_NO_DEMAND_TEXT if no_flex_demand else ("MATERIAL FALTANTE" if material_missing else ("CUMPLE" if ok else "NO CUMPLE")),
+            fs_label,
+            assessed["status"] if assessed is not None else (FLEX_NO_DEMAND_TEXT if no_flex_demand else ("MATERIAL FALTANTE" if material_missing else ("CUMPLE" if ok else "NO CUMPLE"))),
         ]
         for col_idx, value in enumerate(row_values):
             cell = table.rows[row_idx].cells[col_idx]
             cell.width = Mm(widths[col_idx])
             cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
-            _set_cell_shading(cell, "E7F7EC" if ok else "FDECEC")
+            state = assessed["ok"] if assessed is not None else ok
+            _set_cell_shading(cell, "FFF2CC" if state is None else ("E7F7EC" if state else "FDECEC"))
             _set_cell_text(cell, value, font_size=7.0, align=WD_ALIGN_PARAGRAPH.CENTER, color="111827")
     doc.add_paragraph("")
 
@@ -507,15 +538,14 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
         ("Espesor ala inferior", f"{_fmt_num(card.get('t_bot_mm'), 2)} mm ({_fmt_num(card.get('t_bot_in'), 4)} in)"),
         ("Espesor de alma", f"{_fmt_num(card.get('t_web_mm'), 2)} mm ({card.get('t_web_in', '-')})"),
         ("Altura libre del alma", f"{_fmt_num(card.get('h_web_mm'), 2)} mm"),
-        ("Configuración de alma", str(card.get("web_configuration_label", "Simple") or "Simple")),
+        ("Alma", str(card.get("web_count", 1))),
         ("σ admisible superior", f"{_fmt_num(card.get('sigma_top_adm_kgcm2'), 2)} kg/cm²" if card.get("sigma_top_adm_kgcm2") is not None else "-"),
         ("σ admisible inferior", f"{_fmt_num(card.get('sigma_bot_adm_kgcm2'), 2)} kg/cm²" if card.get("sigma_bot_adm_kgcm2") is not None else "-"),
     ]
-    if bool(card.get("double_web_enabled")):
+    if card.get("web_count", 1) > 1:
         kv_rows.extend(
             [
-                ("Distancia centro a cara interna", f"{_fmt_num(card.get('double_web_inner_face_offset_mm'), 2)} mm"),
-                ("Luz libre entre almas", f"{_fmt_num(card.get('double_web_clear_gap_mm'), 2)} mm"),
+                ("Separación entre caras interiores de almas laterales", "90 mm"),
                 ("Espesor de cada alma", f"{_fmt_num(card.get('t_web_mm'), 2)} mm"),
             ]
         )
@@ -648,13 +678,16 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
 
     material_error = bool(card.get("material_error"))
     chapon_context_error = bool(card.get("chapon_context_error"))
-    double_web_error = _is_double_web_error_card(card)
+    web_geometry_error = _is_web_geometry_error_card(card)
     fs_text = str(card.get("fs_text") or "").strip()
-    if (double_web_error or material_error or chapon_context_error) and not no_flex_demand:
-        if double_web_error:
+    assessment = card.get("assessment")
+    if assessment is not None:
+        _add_paragraph(doc, "La propiedad tabulada es fluencia sin reducir; el FS requerido se aplica una sola vez.", font_size=8.9)
+    if (web_geometry_error or (material_error and assessment is None) or chapon_context_error) and not no_flex_demand:
+        if web_geometry_error:
             _add_paragraph(
                 doc,
-                "ERR DOBLE ALMA - Sección no verificable por configuración geométrica de alma",
+                "ERR ALMA - Sección no verificable por configuración geométrica de alma",
                 bold=True,
                 font_size=9.3,
                 color="B00020",
@@ -663,15 +696,14 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
             _add_kv_table(
                 doc,
                 [
-                    ("Configuración de alma", str(card.get("web_configuration_label", "Doble") or "Doble")),
-                    ("Distancia centro a cara interna", f"{_fmt_num(card.get('double_web_inner_face_offset_mm'), 2)} mm"),
-                    ("Luz libre entre almas", f"{_fmt_num(card.get('double_web_clear_gap_mm'), 2)} mm"),
-                    ("Motivo", str(card.get("double_web_error") or "Geometría de doble alma inválida")),
+                    ("Alma", str(card.get("web_count", 1))),
+                    ("Separación entre caras interiores de almas laterales", "90 mm"),
+                    ("Motivo", str(card.get("web_geometry_error") or "Geometría de almas inválida")),
                 ],
             )
             _add_paragraph(
                 doc,
-                "Debe corregirse la distancia de doble alma antes de validar la sección.",
+                "Debe corregirse la geometría de almas antes de validar la sección.",
                 font_size=8.9,
                 color="111827",
                 spacing_after_pt=4,
@@ -760,7 +792,7 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
             result_wnec = _safe_float(getattr(card.get("result"), "Wreq_cm3", None))
         if result_fs is None:
             fs_values = [v for v in (_safe_float(card.get("fs_top")), _safe_float(card.get("fs_bot"))) if v is not None]
-            result_fs = min(fs_values) if fs_values else 0.0
+            result_fs = min(fs_values) if fs_values else None
         if governing_component.get("wreq_cm3") is not None:
             result_wnec = _safe_float(governing_component.get("wreq_cm3"))
         elif result_wnec is None:
@@ -779,6 +811,12 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
             _add_equation_paragraph(doc, eq)
         _add_component_check_table(doc, component_checks, fs_required)
         compliance = True if no_flex_demand else is_fs_compliant(result_fs, fs_required)
+        conclusion = 'CUMPLE' if compliance else 'NO CUMPLE'
+        if assessment is not None:
+            compliance = assessment["ok"]
+            conclusion = assessment["status"].upper() if compliance is not None else assessment["status"]
+            if not assessment["complete"]:
+                conclusion += " (cobertura parcial)"
         gov_text = ""
         if governing_component:
             gov_text = (
@@ -787,12 +825,17 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
             )
         _add_paragraph(
             doc,
-            f"Conclusión: la sección {sec} {'CUMPLE' if compliance else 'NO CUMPLE'} la verificación a flexión respecto del FS mínimo exigido de {_fmt_num(fs_required, 2)}.{gov_text}",
+            f"Conclusión: la sección {sec}: {conclusion}; verificación a flexión respecto del FS mínimo exigido de {_fmt_num(fs_required, 2)}.{gov_text}",
             bold=True,
             font_size=9.2,
             color="0A7F2E" if compliance else "B00020",
             spacing_after_pt=7,
         )
+        if assessment is not None:
+            for diagnostic in assessment["diagnostics"]:
+                _add_paragraph(doc, diagnostic, font_size=8.9)
+    else:
+        _add_paragraph(doc, "Flexión no evaluada: falta la posición o la solicitación de esta sección.", font_size=8.9)
     shear = card.get("shear") or {}
     if shear.get("V_kg") is not None and shear.get("tau_adm_kgcm2") is not None and shear.get("tau_max_kgcm2") is not None:
         _add_paragraph(doc, "Verificación al cortante", bold=True, font_size=9.3, color="334155", spacing_after_pt=3)
@@ -803,9 +846,15 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
         ]:
             _add_equation_paragraph(doc, eq)
         shear_ok = float(shear.get("fs_shear") or 0.0) >= 1.0
+        shear_status = 'CUMPLE' if shear_ok else 'NO CUMPLE'
+        if shear.get("assessment") is not None:
+            shear_ok = shear["assessment"]["ok"]
+            shear_status = shear["assessment"]["status"]
+            for diagnostic in shear["assessment"]["diagnostics"]:
+                _add_paragraph(doc, diagnostic, font_size=8.9)
         _add_paragraph(
             doc,
-            f"Conclusión parcial por cortante: la sección {sec} {'CUMPLE' if shear_ok else 'NO CUMPLE'} en la zona de {shear.get('zone', '-')}.",
+            f"Conclusión parcial por cortante: la sección {sec}: {shear_status} en la zona de {shear.get('zone', '-')}.",
             bold=True,
             font_size=8.9,
             color="0A7F2E" if shear_ok else "B00020",
@@ -816,6 +865,28 @@ def _add_row_memory(doc, card: Dict[str, Any], fs_required: float) -> None:
 def _add_deflection_section(doc, resultados: Optional[MemoriaResultados], deflection_context: Optional[Dict[str, Any]]) -> None:
     _add_paragraph(doc, "2.99 Verificación de flecha", bold=True, font_size=10.5, color="334155", spacing_after_pt=4)
     ctx = dict(deflection_context or {})
+    if ctx.get("kind") == "unavailable":
+        _add_paragraph(doc, str(ctx["reason"]), font_size=8.9, color="334155")
+        return
+    if ctx.get("kind") == "elastic_variable_ei":
+        _add_paragraph(doc, "Tres apoyos rígidos — EI variable", bold=True)
+        _add_paragraph(doc, "; ".join(ctx["assumptions"]))
+        _add_kv_table(doc, [
+            ("Fuente de inercia", str(ctx["i_source"])),
+            ("Unidades del modelo", ", ".join(ctx["units"])),
+            ("Deformación elástica mínima muestreada [mm]", f"{ctx['vmin_mm']:.9g}"),
+            ("Máximo |v elástica| muestreado [mm]", f"{ctx['vmax_abs_mm']:.9g}"),
+            ("Residuo de compatibilidad [mm]", f"{ctx['compatibility_residual_mm']:.9g}"),
+            ("Convergencia", "Alcanzada" if ctx["converged"] else "No alcanzada"),
+            ("Verificación de límite de flecha", "No evaluado"),
+        ])
+        _add_paragraph(doc, "Deformación elástica sin sumar precurvatura. No se impone geometría inicial.")
+        _add_paragraph(doc, "No comprueba suspensión ni contacto. Una reacción negativa requiere un vínculo capaz de resistir ese sentido.")
+        if ctx["negative_reactions"]:
+            _add_paragraph(doc, "Este resultado contiene reacciones negativas (modelo bilateral).")
+        for diagnostic in ctx["diagnostics"]:
+            _add_paragraph(doc, diagnostic + ". Estimaciones de refinamiento, no cotas rigurosas de error.")
+        return
     if resultados is not None and resultados.vmin_mm is not None:
         ctx.setdefault("vmin_mm", resultados.vmin_mm)
         ctx.setdefault("x_vmin_mm", resultados.x_vmin_mm)
@@ -837,8 +908,8 @@ def _add_deflection_section(doc, resultados: Optional[MemoriaResultados], deflec
         [
             ("Fuente de inercia", str(ctx.get("i_source", "-") or "-")),
             ("Convexidad adoptada", f"{_fmt_num(ctx.get('camber_mid_mm', 0.0), 2)} mm"),
-            ("Flecha mínima obtenida", f"{_fmt_num(ctx.get('vmin_mm', 0.0), 2)} mm"),
-            ("Posición de flecha mínima", f"{_fmt_num(ctx.get('x_vmin_mm', 0.0), 0)} mm"),
+            ("Desplazamiento total mínimo (elástico + precurvatura)", f"{_fmt_num(ctx.get('vmin_mm', 0.0), 2)} mm"),
+            ("Posición de flecha mínima", f"{format_position_mm(ctx.get('x_vmin_mm', 0.0))} mm"),
             ("Límite geométrico inferior", f"{_fmt_num(ctx.get('limit_y_mm', 0.0), 2)} mm"),
             ("Flecha utilizada", f"{_fmt_num(ctx.get('utilized_mm', 0.0), 2)} mm"),
             ("Flecha admisible", f"{_fmt_num(ctx.get('allowable_mm', 0.0), 2)} mm"),
@@ -879,6 +950,8 @@ def _add_verification_memory(
         color="111827",
         spacing_after_pt=6,
     )
+    if not cards:
+        _add_paragraph(doc, "Verificación de sección no evaluada: no hay secciones con datos suficientes.", font_size=8.9)
     for card in cards:
         _add_row_memory(doc, dict(card), fs_required)
     _add_deflection_section(doc, resultados, deflection_context)
@@ -925,7 +998,7 @@ def _add_verification_tables(
     *,
     headers: Sequence[str],
     data: Sequence[Sequence[str]],
-    row_ok: Sequence[bool],
+    row_ok: Sequence[Optional[bool]],
     fs_required: float,
     n_beams: int,
 ) -> None:
@@ -961,8 +1034,8 @@ def _add_verification_tables(
             _set_cell_text(cell, headers[src_idx], bold=True, font_size=8.0, align=WD_ALIGN_PARAGRAPH.CENTER, color="FFFFFF")
         for row_pos, src_row in enumerate(used_rows, start=1):
             filled = any((cell or "").strip() for cell in data[src_row])
-            ok = bool(row_ok[src_row]) if src_row < len(row_ok) else False
-            fill = "DCFCE7" if ok else ("FEE2E2" if filled else "F3F4F6")
+            ok = row_ok[src_row] if src_row < len(row_ok) else None
+            fill = "FFF2CC" if ok is None and filled else ("DCFCE7" if ok else ("FEE2E2" if filled else "F3F4F6"))
             for col_pos, (src_idx, width_mm) in enumerate(available):
                 cell = table.rows[row_pos].cells[col_pos]
                 cell.width = Mm(width_mm)
@@ -1102,8 +1175,26 @@ def export_memoria_docx(
     _configure_document(doc)
     _add_header(doc, header, caso)
     _add_case_summary(doc, caso, resultados, seccion, extras)
-    _add_global_images(doc, imagenes)
-    _add_theory_section(doc)
+    if caso is not None:
+        for line in support_summary_lines(caso.admissibility or ReactionAdmissibility((), False)):
+            _add_paragraph(doc, line, font_size=8.9)
+        if caso.transfer_check is not None:
+            _add_paragraph(doc, caso.transfer_check.describe(_fmt_num), font_size=8.9)
+        for line in caso.weight_traceability:
+            _add_paragraph(doc, line, font_size=8.9)
+    elastic_only = bool(deflection_context and deflection_context.get("kind") == "elastic_variable_ei")
+    deflection_unavailable = bool(deflection_context and deflection_context.get("kind") == "unavailable")
+    if deflection_unavailable:
+        imagenes = {key: value for key, value in imagenes.items() if key != "deflection"}
+    _add_global_images(doc, imagenes, elastic_only=elastic_only)
+    _add_theory_section(doc, elastic_only=elastic_only, deflection_unavailable=deflection_unavailable)
+    longitudinal = verification.get("longitudinal")
+    if longitudinal:
+        _add_paragraph(doc, "Verificación de flexión longitudinal", bold=True, font_size=10)
+        for line in summary_lines(longitudinal):
+            _add_paragraph(doc, line, font_size=8.9)
+        _add_paragraph(doc, longitudinal.get("method", ""), font_size=8.5)
+    _add_paragraph(doc, "Las verificaciones locales siguientes corresponden únicamente a las estaciones indicadas.", font_size=8.9)
     _add_verification_memory(
         doc,
         cards,
@@ -1124,4 +1215,12 @@ def export_memoria_docx(
     out = Path(out_docx_path if str(out_docx_path).lower().endswith(".docx") else f"{out_docx_path}.docx")
     out.parent.mkdir(parents=True, exist_ok=True)
     localize_docx_to_spanish_ar(doc)
-    doc.save(str(out))
+    # Publish only a complete DOCX. A failed ZIP write must not replace a
+    # previous report or leave a partial document at the requested destination.
+    with tempfile.NamedTemporaryFile(prefix=".memoria_", suffix=".docx", dir=out.parent, delete=False) as staged:
+        staged_path = Path(staged.name)
+    try:
+        doc.save(str(staged_path))
+        os.replace(staged_path, out)
+    finally:
+        staged_path.unlink(missing_ok=True)

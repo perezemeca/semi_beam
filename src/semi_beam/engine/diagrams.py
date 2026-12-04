@@ -17,7 +17,8 @@ class VMDiagram:
     Convención interna:
     - Fuerzas + arriba (Fy_internal)
     - Distribuida interna w_up (kg/mm) + arriba
-    - Momento puntual interno M_internal (kg*mm), CCW+ => salto + en M(x)
+    - Par externo M_internal (kg*mm), CCW+ => salto - en M(x)
+    - V suma fuerzas a la izquierda; M sagante+, dM/dx = V entre cargas puntuales
 
     Dominio para graficar:
     - x_start .. x_end (puede incluir x<0 y x>L)
@@ -95,10 +96,10 @@ class VMDiagram:
             xc = 0.5 * (a + b)
             M += np.sum(w * L * (xcol - xc) * in2, axis=1)
 
-        # momentos puntuales: M += M0 * H(x-xk)
+        # Equilibrio del corte izquierdo: un par externo CCW+ aporta -M0.
         if self.pm_x.size:
             Hm = (x[:, None] >= self.pm_x[None, :]).astype(float)
-            M += Hm @ self.pm_M
+            M -= Hm @ self.pm_M
 
         return M
 
@@ -125,7 +126,7 @@ class VMDiagram:
         if self.pm_x.size:
             mask = np.isclose(self.pm_x, x0, atol=1e-9)
             if np.any(mask):
-                jM = float(np.sum(self.pm_M[mask]))
+                jM = -float(np.sum(self.pm_M[mask]))
         return jV, jM
 
     def sample(self, n_per_segment: int = 80) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:

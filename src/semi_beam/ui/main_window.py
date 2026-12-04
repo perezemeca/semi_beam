@@ -1,26 +1,32 @@
 # path: src/semi_beam/ui/main_window.py
 from __future__ import annotations
 
+from semi_beam.ui.number_presentation import ceil_text, reaction_notes_ui
+
 import sys
 import os
 import tempfile
 from datetime import datetime
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from math import isfinite
 from pathlib import Path
 from typing import List, Optional, Tuple, Dict, Any, Sequence
 
 import matplotlib
 matplotlib.use("QtAgg")
 import matplotlib.pyplot as plt
+from copy import deepcopy
+from html import escape
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 import numpy as np
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QWheelEvent, QIcon, QColor, QBrush, QImage, QPainter
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLabel, QDoubleSpinBox, QPushButton, QTableWidget, QTableWidgetItem,
-    QSizePolicy, QSplitter, QScrollArea, QTabWidget, QMessageBox, QFileDialog,
-    QToolButton, QFrame, QComboBox, QDialog, QCheckBox, QGroupBox, QAbstractItemView
+    QSizePolicy, QSplitter, QScrollArea, QTabWidget, QStackedWidget, QMessageBox, QFileDialog,
+    QToolButton, QFrame, QComboBox, QDialog, QCheckBox, QGroupBox, QAbstractItemView, QLineEdit
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 
@@ -37,10 +43,15 @@ from semi_beam.ui.numeric_delegate import (
 
 # ---- Dominio / motor / view ----
 from semi_beam.domain.beam import Beam
+from semi_beam.services.axis_lift_description import describe_axis_lift
+from semi_beam.services.equivalent_load_description import describe_equivalent_load
+from semi_beam.services.position_presentation import format_position_mm
+from semi_beam.services.transfer_check import evaluate_transfer
+from semi_beam.services.weight_traceability import TRACE_FIELDS, describe_weight_traceability
 from semi_beam.domain.loads import PointForce, DistUniform, PointMoment
 from semi_beam.domain.labels import p_index, next_free_p_index, to_internal_Fy, to_internal_w_up
 from semi_beam.engine.normalize import normalize_inputs
-from semi_beam.engine.constraints import check_no_overlap, dist_interval
+from semi_beam.engine.constraints import input_dist_interval
 from semi_beam.view.style import RenderStyle
 from semi_beam.view.renderer_fbd import render_fbd
 
@@ -50,7 +61,13 @@ from semi_beam.domain.cases import BeamCase
 from semi_beam.domain.results import EquilibriumResult
 from semi_beam.engine.equilibrium import solve_equilibrium
 from semi_beam.engine.reactions import ReactionsResult, solve_reactions_2support, solve_reactions_3support
+from semi_beam.engine.reaction_admissibility import (
+    ReactionAdmissibility, ReactionAssessment as ReactionLimitUsage,
+    evaluate_reactions, evaluate_support_points, summary_lines as support_summary_lines,
+)
 from semi_beam.engine.deflection import compute_total_deflection
+from semi_beam.services.deflection_scope import DeflectionUnavailable, historical_deflection_restriction
+from semi_beam.engine.variable_ei import VariableEIResult
 from semi_beam.engine.diagrams import build_V_M
 from semi_beam.view.diagram_hover import DiagramHoverInspector, HoverCurve
 from semi_beam.view.renderer_vm import render_shear, render_moment, render_deflection
@@ -62,13 +79,17 @@ from semi_beam.services.memoria_calculo_docx import (
     MemoriaSeccion,
 )
 from semi_beam.services.branding import ensure_calculeitor_icon
-from semi_beam.services.study_storage import load_study_file, save_study_file
+from semi_beam.services.study_storage import load_study_file, save_study_file, required_study_version, VARIABLE_EI_REACTION_MODEL
+from semi_beam.sections.web_configuration import study_web_warnings, web_migration_notice
 
 # ---- Verificador (TU UI anterior) ----
 from semi_beam.ui.section_check_panel import SectionCheckPanel
+from semi_beam.ui.tandem_position import TandemPositionControl, UndeterminedTandemReactions
 from semi_beam.ui.memoria_header_dialog import MemoriaHeaderDialog
-from semi_beam.ui.reactions_tab import SemiTrailerReactionsTab
-from semi_beam.ui.number_parsing import normalize_decimal_text, try_parse_user_float
+from semi_beam.ui.reactions_tab import SemiTrailerReactionsTab, VARIABLE_EI_MODEL_LABEL
+from semi_beam.ui.numeric_delegate import ensure_no_rejected_edits
+from semi_beam.ui.number_parsing import try_parse_user_float, numeric_text, NUMBER_INPUT_HELP
+from semi_beam.ui.numeric_delegate import table_color, status_text_color, COLLAPSIBLE_STYLE, read_numeric_cell, finish_table_edit
 
 
 # ============================================================
@@ -158,19 +179,7 @@ class CollapsibleBox(QWidget):
         self._btn.setChecked(False)
         self._btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self._btn.setArrowType(Qt.RightArrow)  # arranque contraído
-        self._btn.setStyleSheet("""
-            QToolButton {
-                border: none;
-                background: transparent;
-                padding: 4px 6px;
-                text-align: left;
-                font-weight: 600;
-            }
-            QToolButton:checked { background: transparent; color: black; }
-            QToolButton:hover { background: rgba(0,0,0,0.04); }
-            QToolButton:pressed { background: rgba(0,0,0,0.06); }
-            QToolButton:focus { outline: none; }
-        """)
+        self._btn.setStyleSheet(COLLAPSIBLE_STYLE)
 
         self._content = QWidget()
         self._content_layout = QVBoxLayout(self._content)
@@ -228,14 +237,15 @@ def _spin_text(sp: QDoubleSpinBox) -> str:
     try:
         le = sp.lineEdit()
         if le is not None:
-            return (le.text() or "").strip()
+            value = sp.input_value()
+            return numeric_text(value) if value is not None else (le.text() or "").strip()
     except Exception:
         pass
     return (sp.text() or "").strip()
 
 
 def _spin_value_or_none(sp: QDoubleSpinBox) -> Optional[float]:
-    return try_parse_user_float(_spin_text(sp), allow_negative=float(sp.minimum()) < 0.0)
+    return sp.input_value()
 
 
 def _is_reaction_label(label: str) -> bool:
@@ -261,7 +271,7 @@ def _compute_x_view(beam_L: float, points: List[PointForce], dists: List[DistUni
     return x_min - margin, x_max + margin
 
 
-def _fmt_plain(v, decimals: int = 2) -> str:
+def _fmt_export(v, decimals: int = 2) -> str:
     """Formatea números para UI/texto. Tolerante a None (devuelve '-')."""
     if v is None:
         return "-"
@@ -274,6 +284,14 @@ def _fmt_plain(v, decimals: int = 2) -> str:
     return s
 
 
+def _fmt_plain(v, decimals=2):
+    return ceil_text(v)
+
+
+def format_position_ui(value):
+    return ceil_text(value, grouped=True)
+
+
 def _point_value(points: List[PointForce], label: str, default: float = 0.0) -> float:
     for pf in points:
         if pf.label == label:
@@ -283,7 +301,7 @@ def _point_value(points: List[PointForce], label: str, default: float = 0.0) -> 
 
 
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "3.0.0"
 APP_TITLE_BASE = "Calculeitor - Acoplado / Semirremolque / Bitren"
 
 DIRECTIONAL_OFFSET_MIN_MM = 2400.0
@@ -303,19 +321,14 @@ class SessionCache:
     note_text: str
     deflection_supports: Optional[Tuple[float, float]] = None
     memoria_header: dict = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class ReactionLimitUsage:
-    label: str
-    reaction_kg: float
-    limit_kg: Optional[float]
-    percent: Optional[float]
-    exceeded: bool
-
-    @property
-    def status(self) -> str:
-        return "excedido" if self.exceeded else "admisible"
+    # Physical constraints of this solution, separate from applied point loads.
+    active_supports: Tuple[Tuple[str, float], ...] = ()
+    admissibility: Optional[ReactionAdmissibility] = None
+    reactions_prescribed: bool = False
+    # Presentation context only: the automatic load appended by solve_equilibrium.
+    equivalent_q: Optional[DistUniform] = None
+    # Text captured with this solution, shared by screen and DOCX (not persisted).
+    position_summary: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -327,6 +340,7 @@ class RealLoadCandidate:
     lift_load: Optional[PointForce]
     max_usage_pct: float
     feasible: bool
+    admissibility: ReactionAdmissibility
 
 
 @dataclass(frozen=True)
@@ -338,6 +352,9 @@ class RealLoadSearchResult:
     feasible_count: int
     candidate_count: int
     limiting_label: Optional[str]
+    incompatible_count: int = 0
+    overloaded_count: int = 0
+    unaccredited_count: int = 0
 
 
 # ============================================================
@@ -362,6 +379,14 @@ class UnitTab(QWidget):
         self._cached: Optional[SessionCache] = None
         self._last_diag = None
         self._view_mode = "inputs"
+        self.working_xt = None
+        self._equivalent_base = None
+        self._equivalent_signature = None
+        self._working_solution = None
+        self._position_search = None
+        self._position_origin = "working"
+        self._preview_pending = False
+        self._motor_editors = set()
 
         self._all_boxes: List[CollapsibleBox] = []
 
@@ -401,10 +426,6 @@ class UnitTab(QWidget):
         self.cmb_load_mode = QComboBox()
         self.cmb_load_mode.addItems([self.LOAD_MODE_EQUIVALENT, self.LOAD_MODE_REAL])
         self.chk_axis_lift = QCheckBox("Levante de eje")
-        self.chk_axis_lift.setToolTip(
-            "Agrega una carga puntual descendente automática para evaluar esfuerzos. "
-            "No modifica apoyos ni la posición calculada del tándem; recalcula reacciones."
-        )
 
         # --- Entradas motor comunes ---
         self.Lc = FlexibleDoubleSpinBox()
@@ -435,8 +456,8 @@ class UnitTab(QWidget):
             step=25.0,
         )
         self.dir_offset.setToolTip(
-            "Distancia normativa desde el segundo eje al eje direccional. "
-            "Rango permitido: 2400 a 4000 mm."
+            "Distancia desde el segundo eje al direccional (2400 a 4000 mm). "
+            "El resumen indica también la distancia del direccional al centro del grupo."
         )
 
         # Bitren Rp2
@@ -445,7 +466,7 @@ class UnitTab(QWidget):
 
         self.Rp2 = FlexibleDoubleSpinBox()
         self._setup_motor_spin(self.Rp2, minv=0.0, maxv=1e12, decimals=2, step=50.0)
-        self.Rp2.setToolTip("En Bitren se conserva como carga conocida descendente y se muestra contra el limite ingresado.")
+        self.Rp2.setToolTip("En Bitren se conserva como carga conocida descendente; no es apoyo ni capacidad independiente.")
 
         # Labels según tab
         if self.is_acoplado:
@@ -473,19 +494,39 @@ class UnitTab(QWidget):
             form.addRow("Reacción en direccional [Kg] (UP+):", self.Rd)
             form.addRow("Offset direccional desde 2º eje [mm]:", self.dir_offset)
 
+        self._reaction_input_labels = {
+            self.R_front_or_kp: (form.labelForField(self.R_front_or_kp),
+                                "tren delantero" if self.is_acoplado else "perno rey"),
+            self.Rt: (form.labelForField(self.Rt), "tándem"),
+        }
+        if not self.is_acoplado and not self.is_bitren:
+            self._reaction_input_labels[self.Rd] = (form.labelForField(self.Rd), "direccional")
+        self.cmb_load_mode.currentIndexChanged.connect(self._update_reaction_input_labels)
+        self._update_reaction_input_labels()
+
         if self.is_bitren:
             form.addRow("x_Rp2 relativo a L [mm]:", self.x_rp2_rel)
             form.addRow("Rp2 [Kg] (DOWN+):", self.Rp2)
 
+        # Existing manual declarations survive round-trip/export but are not inputs.
+        self.design_context_fields = {}
+        for key in TRACE_FIELDS:
+            editor = QLineEdit(self)
+            editor.hide()
+            self.design_context_fields[key] = editor
+        # Preserve saved coupling data without creating controls in the form.
+        self._hitch_context = dict.fromkeys(
+            ("hitch_maximum", "hitch_unit", "hitch_source", "hitch_condition"), ""
+        ) if self.is_bitren else {}
+
         btns = QHBoxLayout()
         self.btn_solve = QPushButton("Resolver equilibrio")
-        self.btn_clear = QPushButton("Volver a entradas")
-        self.btn_reset = QPushButton("Reset")
         btns.addWidget(self.btn_solve)
-        btns.addWidget(self.btn_clear)
-        btns.addWidget(self.btn_reset)
         btns.addStretch(1)
         form.addRow(btns)
+        self.tandem_position = TandemPositionControl(self)
+        form.addRow(self.tandem_position)
+        self.btn_solve.setToolTip("Solicitar una nueva posición sugerida con el método de equilibrio actual.")
 
         motor_v.addWidget(formw)
 
@@ -539,25 +580,17 @@ class UnitTab(QWidget):
         self.lbl_deflection.setWordWrap(True)
         self.lbl_deflection.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
 
-        # ==========================
-        # Collapsible: Notas
-        # ==========================
-        n_box = CollapsibleBox("Notas")
-        self._all_boxes.append(n_box)
-        root.addWidget(n_box)
-        n_v = n_box.content_layout()
-
-        self.note_label = QLabel("(sin notas)")
+        # Keep diagnostic consumers intact without a Notes block in the form.
+        self._diagnostic_container = QWidget(self)
+        self._diagnostic_container.hide()
+        self.note_label = QLabel("(sin notas)", self._diagnostic_container)
         self.note_label.setWordWrap(True)
         self.note_label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
-        n_v.addWidget(self.note_label)
-
-        self.lbl_reaction_limits = QLabel("")
+        self.lbl_reaction_limits = QLabel("", self._diagnostic_container)
         self.lbl_reaction_limits.setWordWrap(True)
         self.lbl_reaction_limits.setTextFormat(Qt.RichText)
         self.lbl_reaction_limits.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.lbl_reaction_limits.setVisible(False)
-        n_v.addWidget(self.lbl_reaction_limits)
 
         root.addStretch(1)
 
@@ -570,6 +603,8 @@ class UnitTab(QWidget):
         self.cmb_config.currentIndexChanged.connect(lambda _i: self._apply_config_defaults())
         self.cmb_config.activated.connect(lambda _i: self._apply_config_defaults())
         self.cmb_semi_tipo.currentIndexChanged.connect(lambda _i: self._populate_configs())
+        self.cmb_load_mode.currentIndexChanged.connect(lambda _i: self._update_axis_lift_help())
+        self.chk_axis_lift.toggled.connect(lambda _checked: self._update_axis_lift_help())
 
         # aplicar defaults iniciales
         self._clear_motor_inputs()
@@ -583,6 +618,11 @@ class UnitTab(QWidget):
     # -------------------
     # Helpers de inputs
     # -------------------
+    def _update_reaction_input_labels(self, *_):
+        kind = "Máximo admisible" if self.uses_real_loads_mode() else "Reacción prescrita"
+        for label, name in self._reaction_input_labels.values():
+            label.setText(f"{kind} en {name} [kgf]:")
+
     def _setup_motor_spin(self, sp: QDoubleSpinBox, *, minv: float, maxv: float, decimals: int, step: float):
         sp.setRange(float(minv), float(maxv))
         sp.setDecimals(int(decimals))
@@ -593,9 +633,9 @@ class UnitTab(QWidget):
         sp.editingFinished.connect(lambda s=sp: self._normalize_spin_editor_text(s))
 
     def _normalize_spin_editor_text(self, sp: QDoubleSpinBox):
+        sp.lineEdit().setModified(False)
         value = _spin_value_or_none(sp)
         if value is None:
-            self._set_spin_blank(sp)
             return
         sp.setValue(value)
 
@@ -635,10 +675,22 @@ class UnitTab(QWidget):
             self.chk_axis_lift.blockSignals(False)
             self.chk_axis_lift.setText("Levante de eje no aplicable")
             self.chk_axis_lift.setEnabled(False)
+            self._update_axis_lift_help()
             return
         _kind, label, kg = mode
         self.chk_axis_lift.setText(f"{label} ({_fmt_plain(kg, 0)} kg automaticos)")
         self.chk_axis_lift.setEnabled(True)
+        self._update_axis_lift_help()
+
+    def axis_lift_context_description(self) -> str:
+        mode = self._axis_lift_mode()
+        return describe_axis_lift(
+            mode[0] if mode is not None else None,
+            enabled=self.axis_lift_enabled(), real_loads=self.uses_real_loads_mode(),
+        )
+
+    def _update_axis_lift_help(self):
+        self.chk_axis_lift.setToolTip(self.axis_lift_context_description())
 
     def axis_lift_enabled(self) -> bool:
         return bool(self.chk_axis_lift.isEnabled() and self.chk_axis_lift.isChecked())
@@ -696,17 +748,16 @@ class UnitTab(QWidget):
             label = "P_levante_primer_eje"
         return PointForce(label=label, x_mm=x_mm, value_user=kg)
 
-    def axis_lift_description(self, *, x_t_mm: float, x_d_mm: Optional[float]) -> Optional[str]:
+    def axis_lift_description(self, *, x_t_mm: float, x_d_mm: Optional[float]) -> str:
         load = self.axis_lift_load(x_t_mm=x_t_mm, x_d_mm=x_d_mm)
         mode = self._axis_lift_mode()
+        context = self.axis_lift_context_description()
         if load is None or mode is None:
-            return None
+            return context
         _kind, label, _kg = mode
         return (
             f"{label}: carga puntual descendente automatica de {_fmt_plain(load.value_user, 0)} kg "
-            f"en x={_fmt_plain(load.x_mm, 0)} mm. No modifica x_t ni los apoyos; "
-            "las reacciones se recalculan con apoyos fijos para evaluar FBD, V(x), M(x) "
-            "y verificacion de seccion."
+            f"en x={_fmt_plain(load.x_mm, 0)} mm. {context}"
         )
 
     def _apply_motor_enablement(self):
@@ -744,21 +795,14 @@ class UnitTab(QWidget):
             self.lbl_reaction_limits.clear()
             self.lbl_reaction_limits.setVisible(False)
             return
-        lines = ["<b>Uso de límites admisibles (Cargas reales):</b>"]
-        for usage in usages:
-            if usage.limit_kg is None or usage.limit_kg <= 0.0 or usage.percent is None:
-                lines.append(
-                    f"{usage.label}: {_fmt_plain(usage.reaction_kg, 1)} kg / límite no definido"
-                )
-                continue
-            color = "#B00020" if usage.exceeded else "#0A7F2E"
-            lines.append(
-                f"{usage.label}: {_fmt_plain(usage.reaction_kg, 1)} kg / "
-                f"límite {_fmt_plain(usage.limit_kg, 0)} kg - "
-                f"<span style=\"color:{color}; font-weight:600;\">"
-                f"{_fmt_plain(usage.percent, 1)} % del límite</span>"
-            )
-        self.lbl_reaction_limits.setText("<br>".join(lines))
+        assessment = ReactionAdmissibility(tuple(usages))
+        lines = support_summary_lines(assessment, fmt=ceil_text)
+        colored = [escape(lines[0])]
+        for row in assessment.supports:
+            color = "#0A7F2E" if row.admissible else "#B00020" if row.direction == "downward" or row.exceeded else "#805500"
+            colored.append(f'<span style="color:{status_text_color(color)};">{escape(row.description(fmt=ceil_text))}</span>')
+        colored.extend(escape(line) for line in lines[1 + len(assessment.supports):])
+        self.lbl_reaction_limits.setText("<br>".join(colored))
         self.lbl_reaction_limits.setVisible(True)
 
     def _validate_required_inputs(self) -> List[str]:
@@ -784,7 +828,8 @@ class UnitTab(QWidget):
         for label, sp in required_motor:
             v = _spin_value_or_none(sp)
             if v is None:
-                errors.append(f"Complete el campo: {label}.")
+                errors.append(f"Complete o corrija el campo: {label}. "
+                              f"Rango entre {ceil_text(sp.minimum())} y {ceil_text(sp.maximum())}. {NUMBER_INPUT_HELP}")
 
         lc = _spin_value_or_none(self.Lc)
         if lc is not None and lc <= 0:
@@ -797,8 +842,33 @@ class UnitTab(QWidget):
 
         _points, _dists, _moms, load_errors = self._build_loads_from_table()
         errors.extend(load_errors)
+        errors.extend(self.section_panel.numeric_input_errors())
+
+        if self.is_bitren:
+            raw = self.design_context()["hitch_maximum"]
+            if raw and try_parse_user_float(raw, allow_negative=False) is None:
+                errors.append("Corrija Máximo vertical del enganche posterior [kgf]. " + NUMBER_INPUT_HELP)
 
         return errors
+
+    def design_context(self):
+        return {**{key: editor.text().strip() for key, editor in self.design_context_fields.items()},
+                **{key: value.strip() for key, value in self._hitch_context.items()}}
+
+    def transfer_check(self, points, *, context=None):
+        if not self.is_bitren:
+            return None
+        values = self.design_context() if context is None else context
+        return evaluate_transfer(
+            _point_value(points, "Rp2"),
+            try_parse_user_float(values["hitch_maximum"], allow_negative=False),
+            unit=values["hitch_unit"], source=values["hitch_source"], condition=values["hitch_condition"])
+
+    def weight_traceability(self, cache, *, context=None, fmt=_fmt_plain):
+        supports = {label for label, _ in cache.active_supports}
+        return describe_weight_traceability(self.design_context() if context is None else context,
+            [p for p in cache.points if p.label not in supports], cache.dists,
+            automatic_q=cache.equivalent_q, fmt=fmt)
 
     def _set_item_editable(self, row: int, col: int, editable: bool):
         it = self.tbl.item(row, col)
@@ -818,8 +888,8 @@ class UnitTab(QWidget):
             flags &= ~Qt.ItemIsEditable
         it.setFlags(flags)
         bg = TABLE_INPUT_BG if editable else TABLE_READONLY_BG
-        it.setBackground(QBrush(QColor(bg)))
-        it.setForeground(QBrush(QColor(TABLE_TEXT_COLOR)))
+        it.setBackground(QBrush(QColor(table_color(bg))))
+        it.setForeground(QBrush(QColor(table_color(TABLE_TEXT_COLOR))))
 
     def _type_combo(self, row: int) -> QComboBox:
         cmb = self.tbl.cellWidget(row, self.COL_TYPE)
@@ -894,25 +964,12 @@ class UnitTab(QWidget):
                     continue
                 self._add_load_row(load_type=str(load.get("type", "Puntual")))
                 row = self.tbl.rowCount() - 1
-                _set_item(self.tbl, row, self.COL_MAG, str(load.get("magnitude", "")))
-                _set_item(self.tbl, row, self.COL_POS, str(load.get("position", "")))
-                _set_item(self.tbl, row, self.COL_LEN, str(load.get("length", "")))
+                _set_item(self.tbl, row, self.COL_MAG, numeric_text(load.get("magnitude", "")))
+                _set_item(self.tbl, row, self.COL_POS, numeric_text(load.get("position", "")))
+                _set_item(self.tbl, row, self.COL_LEN, numeric_text(load.get("length", "")))
                 self._refresh_row_mode(row)
         finally:
             self.tbl.blockSignals(False)
-
-    def reset_tab_inputs(self):
-        self.tbl.setRowCount(0)
-        if (not self.is_acoplado) and (not self.is_bitren):
-            self.cmb_semi_tipo.setCurrentIndex(0)
-        self._populate_configs()
-        self._clear_motor_inputs()
-        self.set_note("(sin notas)")
-        self.set_reaction_limit_summary([])
-        self.clear_deflection_summary()
-        self.set_view_mode("inputs")
-        self.set_cache(None)
-        self.set_diag(None)
 
     # -------------------
     # Configs por tab
@@ -960,6 +1017,15 @@ class UnitTab(QWidget):
                 ])
                 self.cmb_config.setCurrentIndex(0)
 
+        # Keep historical configuration identifiers in .sbeam, while removing
+        # preset offsets from display: the editable field owns the current value.
+        for index in range(self.cmb_config.count()):
+            identifier = self.cmb_config.itemText(index)
+            display = identifier
+            for offset in ("3075", "2450", "3700"):
+                display = display.replace(f" (offset {offset})", "")
+            self.cmb_config.setItemData(index, identifier)
+            self.cmb_config.setItemText(index, display)
         self.cmb_config.blockSignals(False)
         self._apply_config_defaults()
 
@@ -1025,20 +1091,18 @@ class UnitTab(QWidget):
         dists: List[DistUniform] = []
         moms: List[PointMoment] = []
         errors: List[str] = []
-        dist_rows: List[int] = []
-        dist_intervals: List[Tuple[float, float]] = []
         p_count = 0
         d_count = 0
         m_count = 0
 
         for row in range(self.tbl.rowCount()):
             load_type = self._type_combo(row).currentText()
-            mag = _try_float(_get_text(self.tbl, row, self.COL_MAG))
-            pos = _try_float(_get_text(self.tbl, row, self.COL_POS))
-            length = _try_float(_get_text(self.tbl, row, self.COL_LEN))
+            mag = read_numeric_cell(self.tbl, row, self.COL_MAG)
+            pos = read_numeric_cell(self.tbl, row, self.COL_POS)
+            length = read_numeric_cell(self.tbl, row, self.COL_LEN)
 
             if mag is None or pos is None:
-                errors.append(f"Cargas fila {row + 1}: complete magnitud y posición.")
+                errors.append(f"Cargas fila {row + 1}: complete o corrija magnitud y posición. {NUMBER_INPUT_HELP}")
                 continue
             if float(pos) < 0.0:
                 errors.append(f"Cargas fila {row + 1}: la posición no puede ser negativa.")
@@ -1055,21 +1119,13 @@ class UnitTab(QWidget):
                     errors.append(f"Cargas fila {row + 1}: la distribuida requiere longitud > 0.")
                     continue
                 try:
-                    x1, x2 = dist_interval(float(pos), float(length))
+                    x1, _ = input_dist_interval(float(pos), float(length))
                 except Exception as exc:
                     errors.append(f"Cargas fila {row + 1}: {exc}")
                     continue
                 d_count += 1
-                dist_rows.append(row)
-                dist_intervals.append((x1, x2))
+                # Each row is an independent force; overlapping spans add.
                 dists.append(DistUniform(label=f"q{d_count}", x0_mm=x1, Lq_mm=float(length), q_user=float(mag) / float(length)))
-
-        ok, pairs = check_no_overlap(dist_intervals)
-        if not ok:
-            for idx_i, idx_j in pairs:
-                r1 = dist_rows[idx_i] + 1 if idx_i < len(dist_rows) else "?"
-                r2 = dist_rows[idx_j] + 1 if idx_j < len(dist_rows) else "?"
-                errors.append(f"Cargas distribuidas solapadas entre filas {r1} y {r2}.")
 
         return points, dists, moms, errors
 
@@ -1081,10 +1137,13 @@ class UnitTab(QWidget):
         beam = Beam(L_mm=Lc)
         points, dists, moms, load_errors = self._build_loads_from_table()
         if load_errors:
-            notes.extend(load_errors)
+            raise ValueError("VALIDACION: " + "\n".join(load_errors))
         return beam, points, dists, moms, notes
 
     def set_cache(self, cache: Optional[SessionCache]):
+        if cache is None:
+            self.set_reaction_limit_summary([])
+            self.set_note("Sin solución vigente: entradas modificadas o incompletas.")
         self._cached = cache
 
     def get_cache(self) -> Optional[SessionCache]:
@@ -1108,6 +1167,10 @@ class UnitTab(QWidget):
         else:
             self.section_panel.set_moment_provider(lambda x_mm: float(diag.eval_M(float(x_mm))) / 10.0)
             self.section_panel.set_shear_provider(lambda x_mm: float(diag.eval_V(float(x_mm))))
+            cache = self.get_cache()
+            if cache is not None and self.view_mode() == "solved":
+                # Bitren's solved beam ends at x_t + 2070, not at input Lc.
+                self.section_panel.set_longitudinal_context(diag, domain_mm=(0.0, float(cache.beam_plot.L_mm)))
             self.section_panel.clear_results_only()
             self.section_panel.refresh_results_from_context()
 
@@ -1148,7 +1211,7 @@ class UnitTab(QWidget):
             color = "#0A7F2E"
         elif ok is False:
             color = "#B00020"
-        self.lbl_deflection.setStyleSheet(f"color: {color};")
+        self.lbl_deflection.setStyleSheet(f"color: {status_text_color(color)};")
         self.lbl_deflection.setText(text)
 
     def clear_deflection_summary(self, text: str = "Convexidad L/2: +30 mm\nvmin total: -\nUtilizado: - / 60 mm\nEstado: -"):
@@ -1179,17 +1242,19 @@ class UnitTab(QWidget):
                 q_text = ""
                 x0_text = pos
                 if total is not None and Lq is not None and Lq > 0.0:
-                    q_text = _fmt_plain(float(total) / float(Lq), 6)
+                    q_text = numeric_text(float(total) / float(Lq)).removesuffix(".0")
                 if center is not None and Lq is not None:
-                    x0_text = _fmt_plain(float(center) - (float(Lq) / 2.0), 2)
+                    x0_text = numeric_text(float(center) - (float(Lq) / 2.0)).removesuffix(".0")
                 legacy_dists.append([f"q{q_count}", x0_text, length, q_text])
             elif load_type == "Momento":
                 m_count += 1
                 legacy_moms.append([f"M{m_count}", pos, mag])
 
         return {
+            "working_xt_mm": self.working_xt,
+            "design_context": self.design_context(),
             "semi_tipo": self.cmb_semi_tipo.currentText() if hasattr(self, "cmb_semi_tipo") else None,
-            "config_text": self.cmb_config.currentText(),
+            "config_text": self.cmb_config.currentData() or self.cmb_config.currentText(),
             "load_mode": self.load_mode(),
             "motor_inputs": {
                 "Lc": _spin_text(self.Lc),
@@ -1212,26 +1277,43 @@ class UnitTab(QWidget):
         }
 
     def import_state(self, state: Optional[Dict[str, Any]]) -> None:
+        self._motor_editors.clear()
+        self.working_xt = None
+        self._equivalent_base = None
+        self._equivalent_signature = None
+        self._working_solution = None
+        self._preview_pending = False
+        self._position_search = None
+        self._position_origin = "working"
+        self.tandem_position.refresh(None, 0.0, 1.0)
         if not isinstance(state, dict):
+            self._hitch_context = dict.fromkeys(self._hitch_context, "")
+            for editor in self.design_context_fields.values():
+                editor.clear()
+            self.set_cache(None)
+            self.set_diag(None)
+            self.tandem_position.status.setText("Sin posición de trabajo guardada para esta unidad.")
             return
 
         def _set_combo_text(cmb: QComboBox, text: Any) -> None:
             if text is None:
                 return
             idx = cmb.findText(str(text))
+            if idx < 0 and cmb is self.cmb_config:
+                idx = cmb.findData(str(text))
             if idx >= 0:
                 cmb.setCurrentIndex(idx)
 
         def _set_spin_from_text(sp: QDoubleSpinBox, text: Any) -> None:
-            raw = normalize_decimal_text("" if text is None else str(text), allow_negative=float(sp.minimum()) < 0.0)
-            if raw in {"", "-", ".", "-."}:
+            raw = numeric_text(text)
+            if not raw.strip():
                 sp.setValue(float(sp.minimum()))
                 line_edit = sp.lineEdit()
                 if line_edit is not None:
                     line_edit.clear()
                 return
             value = try_parse_user_float(raw, allow_negative=float(sp.minimum()) < 0.0)
-            if value is None:
+            if value is None or not sp.minimum() <= value <= sp.maximum():
                 line_edit = sp.lineEdit()
                 if line_edit is not None:
                     line_edit.setText(raw)
@@ -1248,23 +1330,23 @@ class UnitTab(QWidget):
                     continue
                 rows.append({
                     "type": "Puntual",
-                    "magnitude": str(values[2]) if len(values) > 2 else "",
-                    "position": str(values[1]) if len(values) > 1 else "",
+                    "magnitude": numeric_text(values[2]) if len(values) > 2 else "",
+                    "position": numeric_text(values[1]) if len(values) > 1 else "",
                     "length": "",
                 })
             for values in state_in.get("tbl_dists") or []:
                 if not isinstance(values, list):
                     continue
-                x0 = _try_float(str(values[1])) if len(values) > 1 else None
-                Lq = _try_float(str(values[2])) if len(values) > 2 else None
-                q = _try_float(str(values[3])) if len(values) > 3 else None
-                position = str(values[1]) if len(values) > 1 else ""
-                magnitude = str(values[3]) if len(values) > 3 else ""
-                length = str(values[2]) if len(values) > 2 else ""
+                x0 = _try_float(numeric_text(values[1])) if len(values) > 1 else None
+                Lq = _try_float(numeric_text(values[2])) if len(values) > 2 else None
+                q = _try_float(numeric_text(values[3])) if len(values) > 3 else None
+                position = numeric_text(values[1]) if len(values) > 1 else ""
+                magnitude = numeric_text(values[3]) if len(values) > 3 else ""
+                length = numeric_text(values[2]) if len(values) > 2 else ""
                 if x0 is not None and Lq is not None:
-                    position = _fmt_plain(float(x0) + (float(Lq) / 2.0), 2)
+                    position = numeric_text(float(x0) + (float(Lq) / 2.0)).removesuffix(".0")
                 if q is not None and Lq is not None:
-                    magnitude = _fmt_plain(float(q) * float(Lq), 2)
+                    magnitude = numeric_text(float(q) * float(Lq)).removesuffix(".0")
                 rows.append({
                     "type": "Distribuida",
                     "magnitude": magnitude,
@@ -1305,11 +1387,20 @@ class UnitTab(QWidget):
                 _set_spin_from_text(spin, motor_inputs.get(key))
 
         self.chk_show_deflection.setChecked(True)
+        context = state.get("design_context") or {}
+        self._hitch_context = {key: str(context.get(key, "")) for key in self._hitch_context}
+        for key, editor in self.design_context_fields.items():
+            editor.setText(str(context.get(key, "")))
         self.chk_axis_lift.setChecked(bool(state.get("axis_lift_enabled", False)) and self.chk_axis_lift.isEnabled())
         loads = state.get("loads")
         self._set_load_rows(loads if isinstance(loads, list) else _legacy_load_rows(state))
         self.section_panel.import_state(state.get("section_panel"))
         self.set_view_mode(str(state.get("view_mode", "inputs")))
+        xt = state.get("working_xt_mm")
+        if xt is not None:
+            if isinstance(xt, bool) or not isinstance(xt, (int, float)) or not isfinite(xt):
+                raise ValueError("Posición de trabajo del tándem inválida en el estudio.")
+            self.working_xt = float(xt)
         self.set_cache(None)
         self.set_diag(None)
         self.set_note("(sin notas)")
@@ -1356,6 +1447,9 @@ class FBDApp(QMainWindow):
         self.tabs.addTab(self.tab_semi, "Semirremolque")
         self.tabs.addTab(self.tab_bitren, "Bitren")
         self.tabs.addTab(self.tab_reactions, "Cálculo y verificación")
+        self.tab_laboratory = QWidget()
+        self.laboratory = None  # Construct the independent laboratory on first use.
+        self.tabs.addTab(self.tab_laboratory, "Laboratorio de cargas")
 
         left_lay.addWidget(self.tabs)
         left_host.setMinimumWidth(380)
@@ -1366,8 +1460,10 @@ class FBDApp(QMainWindow):
         right = QVBoxLayout(right_container)
         right.setContentsMargins(0, 0, 0, 0)
 
-        self.fig = plt.Figure()
-        gs = self.fig.add_gridspec(4, 1, height_ratios=[1.35, 1.0, 1.0, 1.0], hspace=0.60)
+        # Measure rendered labels on every draw, including deferred resize draws.
+        # Fixed fractional margins clip the full integer moment tick labels.
+        self.fig = plt.Figure(layout="tight")
+        gs = self.fig.add_gridspec(4, 1, height_ratios=[1.35, 1.0, 1.0, 1.0])
         self.ax_fbd = self.fig.add_subplot(gs[0, 0])
         self.ax_V = self.fig.add_subplot(gs[1, 0], sharex=self.ax_fbd)
         self.ax_M = self.fig.add_subplot(gs[2, 0], sharex=self.ax_fbd)
@@ -1386,6 +1482,9 @@ class FBDApp(QMainWindow):
         self.btn_load_study = QPushButton("Cargar estudio")
         self.btn_export_plots = QPushButton("Exportar gráficos (FBD, V(x), M(x), deformada)")
         self.btn_export_memoria_docx = QPushButton("Exportar memoria de cálculo")
+        # A mouse click must reach the export handler before the active table
+        # editor loses focus; the handler commits it atomically and validates it.
+        self.btn_export_memoria_docx.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.btn_about = QPushButton("Acerca de Calculeitor")
         self.btn_about.clicked.connect(self._show_about)
         btn_row.addWidget(self.btn_save_study)
@@ -1397,7 +1496,9 @@ class FBDApp(QMainWindow):
 
         right.addLayout(btn_row)
         right.addWidget(self.plot_scroll)
-        splitter.addWidget(right_container)
+        self._results_stack = QStackedWidget()
+        self._results_stack.addWidget(right_container)
+        splitter.addWidget(self._results_stack)
 
         splitter.setSizes([380, 1120])
         splitter.setStretchFactor(0, 0)
@@ -1413,11 +1514,18 @@ class FBDApp(QMainWindow):
         self.canvas.installEventFilter(self)
         for tab in [self.tab_acoplado, self.tab_semi, self.tab_bitren]:
             tab.btn_solve.clicked.connect(lambda _=False, t=tab: self._solve_for_tab(t))
-            tab.btn_clear.clicked.connect(lambda _=False, t=tab: self._plot_inputs_for_tab(t))
-            tab.btn_reset.clicked.connect(lambda _=False, t=tab: self._reset_tab(t))
+            tab._position_timer = QTimer(tab)
+            tab._position_timer.setSingleShot(True)
+            tab._position_timer.timeout.connect(lambda t=tab: self._flush_position(t))
+            tab.tandem_position.positionChanged.connect(lambda x, t=tab: self._position_changed(t, x))
+            tab.tandem_position.released.connect(lambda t=tab: self._flush_position(t, final=True))
+            tab.tandem_position.modelChanged.connect(
+                lambda t=tab: self._position_changed(t, t.working_xt) if t.working_xt is not None else None)
 
             def wire(sp, t=tab):
                 sp.valueChanged.connect(lambda *_: self._schedule_replot_tab(t, reset_solution=True))
+                sp.inputEdited.connect(lambda: self._motor_editor_changed(t, sp))
+                sp.editingFinished.connect(lambda: self._motor_editor_finished(t, sp))
 
             wire(tab.Lc)
             wire(tab.x_front_or_kp)
@@ -1437,11 +1545,18 @@ class FBDApp(QMainWindow):
             tab.cmb_load_mode.currentIndexChanged.connect(lambda *_, t=tab: self._schedule_replot_tab(t, reset_solution=True))
 
             tab.tbl.cellChanged.connect(lambda *_, t=tab: self._schedule_replot_tab(t, reset_solution=True))
+            tab.tbl.model().rowsRemoved.connect(lambda *_, t=tab: self._schedule_replot_tab(t, reset_solution=True))
+            for column in (tab.COL_MAG, tab.COL_POS, tab.COL_LEN):
+                tab.tbl.itemDelegateForColumn(column).inputEdited.connect(
+                    lambda t=tab: self._load_editor_changed(t))
+            for editor in tab.design_context_fields.values():
+                editor.textChanged.connect(lambda *_, t=tab: self._schedule_replot_tab(t, reset_solution=True))
             tab.chk_axis_lift.toggled.connect(lambda *_, t=tab: self._schedule_axis_lift_replot(t))
             tab.section_panel.inertia_inputs_changed.connect(lambda t=tab: self._schedule_deflection_replot_tab(t))
 
         self.tab_reactions.plot_data_changed.connect(self._schedule_active_replot)
-        self.tab_reactions.section_panel.inertia_inputs_changed.connect(self._schedule_active_replot)
+        self.tab_reactions.solution_invalidated.connect(self._clear_invalid_reactions_plot)
+        self.tab_reactions.section_panel.inertia_inputs_changed.connect(self._schedule_reactions_deflection_replot)
 
         self.tabs.currentChanged.connect(lambda _i: self._on_tab_changed())
         self.btn_save_study.clicked.connect(self._save_study)
@@ -1450,7 +1565,7 @@ class FBDApp(QMainWindow):
         self.btn_export_memoria_docx.clicked.connect(self._export_memoria_docx)
 
         self.active_tab().set_note("Complete las entradas para visualizar y resolver.")
-        self._clear_plot_canvas("Sin resultados. Complete datos y presione Resolver equilibrio.")
+        self._clear_plot_canvas("Sin resultados. Complete datos para resolver automáticamente.")
         self._update_export_buttons()
 
         self._resize_timer = QTimer(self)
@@ -1540,14 +1655,34 @@ class FBDApp(QMainWindow):
 
     def _on_tab_changed(self):
         self._update_export_buttons()
+        tab = self.active_tab()
+        if tab is self.tab_laboratory:
+            if self.laboratory is None:
+                from semi_beam.ui.laboratory_tab import LaboratoryTab
+                self.laboratory = LaboratoryTab(self.tab_laboratory)
+                layout = QVBoxLayout(self.tab_laboratory)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.addWidget(self.laboratory)
+                self._results_stack.addWidget(self.laboratory.results_widget)
+            self._results_stack.setCurrentWidget(self.laboratory.results_widget)
+            return
+        self._results_stack.setCurrentIndex(0)
+        if isinstance(tab, UnitTab) and tab._preview_pending:
+            self._flush_position(tab, final=True)
+            return
         self._replot_active_tab()
 
     def _update_export_buttons(self):
         self.btn_export_memoria_docx.setEnabled(True)
 
     def _export_study_state(self) -> Dict[str, Any]:
+        tab = self.active_tab()
+        if tab is not self.tab_laboratory:
+            self._finish_export_edits(tab)
+        for unit in (self.tab_acoplado, self.tab_semi, self.tab_bitren, self.tab_reactions):
+            ensure_no_rejected_edits(unit)
         return {
-            "version": 1,
+            "version": 2 if self.tab_reactions.reaction_model.currentData() == VARIABLE_EI_REACTION_MODEL else 1,
             "saved_at": datetime.now().isoformat(timespec="seconds"),
             "active_tab_index": int(self.tabs.currentIndex()),
             "tabs": {
@@ -1559,6 +1694,7 @@ class FBDApp(QMainWindow):
         }
 
     def _apply_study_state(self, state: Dict[str, Any]) -> None:
+        required_study_version(state)  # Reject unknown models before changing any tab.
         tabs = state.get("tabs")
         if not isinstance(tabs, dict):
             raise ValueError("El archivo no contiene pestaÃ±as de estudio vÃ¡lidas.")
@@ -1578,6 +1714,9 @@ class FBDApp(QMainWindow):
         self._replot_active_tab()
 
     def _save_study(self):
+        if self.active_tab() is self.tab_laboratory:
+            self.laboratory._action(self.laboratory.save_dialog)
+            return
         default_name = f"estudio_{datetime.now().strftime('%Y%m%d_%H%M%S')}.sbeam"
         path, _ = QFileDialog.getSaveFileName(self, "Guardar estudio", default_name, "Estudio Semi Beam (*.sbeam)")
         if not path:
@@ -1593,15 +1732,19 @@ class FBDApp(QMainWindow):
             QMessageBox.critical(self, "Guardar estudio", f"No se pudo guardar el estudio: {e}")
 
     def _load_study(self):
+        if self.active_tab() is self.tab_laboratory:
+            self.laboratory._action(self.laboratory.load_dialog)
+            return
         path, _ = QFileDialog.getOpenFileName(self, "Cargar estudio", "", "Estudio Semi Beam (*.sbeam)")
         if not path:
             return
         try:
             state = load_study_file(path)
+            notice = web_migration_notice(study_web_warnings(state))
             self._apply_study_state(state)
             self._current_study_path = path
             self._update_window_title()
-            QMessageBox.information(self, "Cargar estudio", f"Estudio cargado desde:\n{path}")
+            QMessageBox.information(self, "Cargar estudio", f"Estudio cargado desde:\n{path}" + (f"\n\n{notice}" if notice else ""))
         except Exception as e:
             QMessageBox.critical(self, "Cargar estudio", f"No se pudo cargar el estudio: {e}")
 
@@ -1627,22 +1770,40 @@ class FBDApp(QMainWindow):
             self.ax_fbd.text(0.5, 0.5, subtitle, ha="center", va="center", transform=self.ax_fbd.transAxes)
         self.canvas.draw_idle()
 
-    def _reset_tab(self, tab: UnitTab):
-        tab.reset_tab_inputs()
-        if tab is self.active_tab():
-            self._clear_plot_canvas("Tab reiniciado. Complete entradas para resolver.")
-
     def _schedule_replot_tab(self, tab: UnitTab, *, reset_solution: bool):
         if reset_solution:
+            tab._working_solution = None
+            tab._position_search = None
+            tab._preview_pending = False
+            tab.tandem_position.status.setText("Resultados pendientes: entradas modificadas.")
             tab.set_view_mode("inputs")
             tab.set_cache(None)
             tab.set_diag(None)
+            tab.set_note("Entradas modificadas: diagnósticos pendientes de una solución vigente.")
+            self._invalidate_deflection(tab)
+            if tab is self.active_tab() and tab._validate_required_inputs():
+                self._clear_plot_canvas("Entradas modificadas. Resultados anteriores no vigentes.")
         if tab is self.active_tab():
             self._scheduled_replot_kind = "full"
             self._scheduled_replot_tab = None
             self._redraw_timer.start(90)
 
+    def _load_editor_changed(self, tab):
+        self._schedule_replot_tab(tab, reset_solution=True)
+        if tab is self.active_tab():
+            self._clear_plot_canvas("Edición de carga pendiente de confirmar. Resultados anteriores no vigentes.")
+
+    def _motor_editor_changed(self, tab, spin):
+        tab._motor_editors.add(spin)
+        self._schedule_replot_tab(tab, reset_solution=True)
+
+    def _motor_editor_finished(self, tab, spin):
+        if spin in tab._motor_editors:
+            tab._motor_editors.discard(spin)
+            self._schedule_replot_tab(tab, reset_solution=True)
+
     def _schedule_deflection_replot_tab(self, tab: UnitTab):
+        self._invalidate_deflection(tab)
         if tab is not self.active_tab():
             return
         # The final resize replot already consumes the latest section geometry.
@@ -1654,7 +1815,28 @@ class FBDApp(QMainWindow):
         self._scheduled_replot_tab = tab
         self._redraw_timer.start(90)
 
+    def _invalidate_deflection(self, tab):
+        """Withdraw the field and its hover/context before any deferred redraw."""
+        tab.section_panel.set_deflection_context(None)
+        message = "Deformación pendiente: entradas modificadas."
+        tab.clear_deflection_summary(message)
+        if tab is self.active_tab():
+            if self._diagram_hover is not None:
+                self._diagram_hover.replace_curve(self.ax_defl, None)
+            self.ax_defl.clear()
+            self.ax_defl.set_axis_off()
+            self.ax_defl.text(.5, .5, message, ha="center", va="center", transform=self.ax_defl.transAxes)
+            # Paint withdrawal without waiting for the calculation/redraw timer.
+            self.canvas.draw_idle()
+
+    def _schedule_reactions_deflection_replot(self):
+        self._invalidate_deflection(self.tab_reactions)
+        self._schedule_active_replot()
+
     def _flush_scheduled_replot(self):
+        if self._active_table_edit_pending():
+            self._redraw_timer.start(90)
+            return
         kind = self._scheduled_replot_kind
         tab = self._scheduled_replot_tab
         self._scheduled_replot_kind = "full"
@@ -1663,15 +1845,179 @@ class FBDApp(QMainWindow):
             return
         self._replot_active_tab()
 
+    def _active_table_edit_pending(self):
+        tab = self.active_tab()
+        if tab is self.tab_laboratory:
+            return False
+        return (any(table.state() == QAbstractItemView.EditingState
+                    for table in (tab.tbl, tab.section_panel.tbl))
+                or bool(getattr(tab, "_motor_editors", ())))
+
     def _schedule_axis_lift_replot(self, tab: UnitTab):
-        keep_solved = tab.view_mode() == "solved"
+        self._schedule_replot_tab(tab, reset_solution=True)
+
+    def _position_changed(self, tab, position):
+        tab.working_xt = float(position)
+        tab._position_origin = "slider"
+        tab._position_search = None
+        tab._working_solution = None
         tab.set_cache(None)
-        tab.set_diag(None)
-        tab.set_view_mode("solved" if keep_solved else "inputs")
-        if tab is self.active_tab():
-            self._scheduled_replot_kind = "full"
-            self._scheduled_replot_tab = None
-            self._redraw_timer.start(90)
+        if not tab._preview_pending:
+            tab.set_diag(None)
+            tab.section_panel._timer.stop()
+            tab.section_panel.set_longitudinal_pending()
+            tab.set_note("Posición modificada: actualización pendiente.")
+            tab.set_reaction_limit_summary([])
+            self._invalidate_deflection(tab)
+        tab._preview_pending = True
+        tab.tandem_position.status.setText("Posición modificada: reacciones y gráficos pendientes de actualización.")
+        self._redraw_timer.stop()
+        self._resize_timer.stop()
+        # Throttle, not debounce: consume the latest position even during a long drag.
+        if not tab._position_timer.isActive():
+            tab._position_timer.start(100)
+
+    def _flush_position(self, tab, *, final=False):
+        tab._position_timer.stop()
+        if tab is not self.active_tab():
+            return
+        if self._active_table_edit_pending():
+            tab._position_timer.start(40)
+            return
+        dragging = tab.tandem_position.slider.isSliderDown() and not final
+        self._solve_for_tab(tab, suggest=False, preview=dragging, interactive=False)
+
+    def _position_limits(self, tab, case, Lc):
+        if tab.uses_real_loads_mode():
+            lo, hi, _ = self._real_load_search_range(tab=tab, case=case, Lc=Lc)
+        else:
+            # Equivalent equilibrium historically permits an anterior directional
+            # and a group beyond Lc (notably bitren). Do not clamp it to the body.
+            lo, hi = float(case.kingpin.x_mm) + 0.01, float(Lc) + 3000.0
+        return lo, max(lo + 0.01, hi)
+
+    def _resolve_working_position(self, tab, case, Lc, *, suggest):
+        """One mechanical path for auto updates, dragging and document snapshots."""
+        tab._position_search = None
+        if suggest or tab.working_xt is None:
+            tab._position_origin = "capacities" if tab.uses_real_loads_mode() else "prescribed"
+        elif tab._position_origin != "slider":
+            tab._position_origin = "working"
+        lo, hi = self._position_limits(tab, case, Lc)
+        tab.tandem_position.model.setVisible(not tab.uses_real_loads_mode() and case.directional is not None)
+        if tab.uses_real_loads_mode():
+            if suggest or tab.working_xt is None:
+                result = self._solve_real_loads_equilibrium(tab=tab, case=case, Lc=Lc)
+                tab.working_xt = result[0].x_t_mm
+                tab.tandem_position.refresh(tab.working_xt, lo, hi)
+                return result
+            base = None
+        else:
+            signature = repr(case)
+            if tab._equivalent_base is None or signature != tab._equivalent_signature or suggest:
+                # Refresh q from its defining inputs, never from the lift checkbox
+                # or the slider. The suggested x_t is used only on explicit request.
+                tab._equivalent_base = solve_equilibrium(case)
+                tab._equivalent_signature = signature
+            base = tab._equivalent_base
+            if suggest or tab.working_xt is None:
+                tab.working_xt = float(base.x_t_mm)
+        xt = float(tab.working_xt)
+        tab.tandem_position.refresh(xt, lo, hi)
+        if not lo <= xt <= hi:
+            raise ValueError(f"Posición de trabajo x_t={ceil_text(xt)} mm fuera del intervalo [{ceil_text(lo)}, {ceil_text(hi)}] mm. "
+                             "Corrija la geometría, mueva el tándem o solicite una nueva posición.")
+        beam_length = float(xt + 2070.0 if tab.is_bitren else Lc)
+        if base is not None:
+            xd = None if case.directional is None else xt - case.directional.offset_mm
+            lift = tab.axis_lift_load(x_t_mm=xt, x_d_mm=xd)
+            explicit_model = tab.tandem_position.model.currentData() == "constant_ei"
+            if case.directional is not None and lift is None and not explicit_model:
+                if xt != float(base.x_t_mm):
+                    raise UndeterminedTandemReactions(
+                        "Reparto no determinado: tres reacciones prescritas sólo equilibran la posición base. "
+                        "Elija «Tres apoyos: EI constante» para calcular el reparto a posición fija. "
+                        "Cargas y geometría vigentes; reacciones y V/M no disponibles.")
+                return base, None, None
+            if xt == float(base.x_t_mm) and not explicit_model:
+                return self._solve_final_equilibrium_with_axis_lift(
+                    tab=tab, case=case, base_result=base, beam_L_mm=beam_length)
+            fixed_case = replace(case, dist_loads=list(base.solved_dist_loads))
+        else:
+            fixed_case = case
+        candidate = self._evaluate_real_load_candidate(
+            tab=tab, case=fixed_case, beam_L_mm=beam_length, x_t=xt)
+        rr = candidate.reaction_result
+        result = EquilibriumResult(
+            x_t_mm=xt, x_d_mm=candidate.x_d_mm,
+            q_user_kg_per_mm=0.0 if base is None else base.q_user_kg_per_mm,
+            residual_Fy=rr.Fy_total_residual, residual_M0=rr.M0_residual,
+            notes=["Equilibrio a posición de trabajo fija; no se ejecutó búsqueda de x_t.", *rr.notes],
+            solved_point_forces=list(candidate.support_points),
+            solved_dist_loads=list(fixed_case.dist_loads), solved_moments=list(case.moments))
+        return result, candidate.lift_load, rr
+
+    def _show_position_reactions(self, tab, cache, res, *, preview):
+        values = {p.label: p.value_user for p in cache.points}
+        names = {"Rp1": "Delantero" if tab.is_acoplado else "Perno", "Rt": "Grupo", "Rd": "Direccional"}
+        assessments = {row.label: row for row in cache.admissibility.supports}
+        lines = list(self._position_summary(tab, res, for_ui=True))
+        lines.append("Reacciones prescritas:" if cache.reactions_prescribed else "Reacciones calculadas:")
+        for label, _ in cache.active_supports:
+            row = assessments[label]
+            line = f"{names.get(label, label)}: {ceil_text(values[label])} kgf"
+            if row.direction == "downward":
+                line += " — reacción descendente incompatible"
+            if row.exceeded:
+                line += f" — supera el máximo de {ceil_text(row.limit_kg)} kgf"
+            elif row.capacity == "undefined":
+                line += " — capacidad sin acreditar: máximo no definido"
+            lines.append(line)
+        lines.append(cache.admissibility.status)
+        if preview:
+            lines.append("Reacciones y FBD/V/M vigentes. Deformada y verificación pendientes hasta soltar.")
+        tab.tandem_position.status.setText("\n".join(lines))
+
+    def _position_summary(self, tab, res, *, for_ui=False):
+        """Describe only the search/geometry belonging to the current solution."""
+        position_text = format_position_ui if for_ui else format_position_mm
+        titles = {
+            "prescribed": "Posición por reacciones prescritas",
+            "capacities": "Posición seleccionada por capacidades",
+            "slider": "Posición de trabajo elegida con el slider o ajuste en mm",
+            "working": "Posición de trabajo: evaluación a geometría fija",
+        }
+        lines = [titles[tab._position_origin]]
+        coordinates = f"x_t = {position_text(res.x_t_mm)} mm"
+        if res.x_d_mm is not None:
+            coordinates += f"; x_d = {position_text(res.x_d_mm)} mm"
+        lines.append(coordinates)
+        if (not tab.uses_real_loads_mode() and res.x_d_mm is not None
+                and any(p.label == "Rd" for p in res.solved_point_forces)
+                and tab.tandem_position.model.currentData() == "constant_ei"):
+            lines.append("Modelo de reparto elegido: tres apoyos con EI constante; q del caso base conservada.")
+        if res.x_d_mm is not None:
+            lines.extend((
+                f"Offset ingresado: {position_text(tab.directional_offset_from_second_axis())} mm desde el segundo eje al direccional.",
+                f"Distancia efectiva: {position_text(res.x_t_mm - res.x_d_mm)} mm entre el direccional y el centro del tándem.",
+            ))
+        search = tab._position_search
+        if search is not None:
+            kind = "Posición seleccionada" if search.feasible_count else "Candidato diagnóstico"
+            lines.append(f"{search.feasible_count} de {search.candidate_count} posiciones admisibles. "
+                         f"{kind} en {position_text(res.x_t_mm)} mm.")
+            if search.limiting_label is not None:
+                name = {"Rp1": "tren delantero" if tab.is_acoplado else "perno rey",
+                        "Rd": "direccional", "Rt": "tándem"}[search.limiting_label]
+                usage = (ceil_text(search.candidate.max_usage_pct) if for_ui
+                         else f"{search.candidate.max_usage_pct:.2f}").replace(".", ",")
+                lines.append(f"Gobierna el {name}: utilización {usage} %.")
+            lines.append(f"Evaluadas: {search.overloaded_count} sobrecargadas; "
+                         f"{search.incompatible_count} incompatibles; "
+                         f"{search.unaccredited_count} sin acreditar (motivos pueden coincidir).")
+        elif tab._position_origin in ("working", "slider"):
+            lines.append("Evaluación de la posición vigente; sin nueva búsqueda de posiciones.")
+        return tuple(lines)
 
     def _current_style(self) -> RenderStyle:
         return RenderStyle()
@@ -1904,7 +2250,9 @@ class FBDApp(QMainWindow):
     ) -> Tuple[float, bool, Optional[str]]:
         limits = tab.reaction_limit_values()
         max_usage = 0.0
-        feasible = True
+        # This helper also receives chosen.support_points, which includes loads.
+        reactions = {pf.label: pf.value_user for pf in support_points if pf.label in limits and pf.label != "Rp2"}
+        assessment = evaluate_reactions(reactions, limits)
         limiting_label: Optional[str] = None
         for pf in support_points:
             if pf.label == "Rp2":
@@ -1916,9 +2264,7 @@ class FBDApp(QMainWindow):
             if usage > max_usage:
                 max_usage = usage
                 limiting_label = pf.label
-            if usage > 100.0 + 1e-9:
-                feasible = False
-        return max_usage, feasible, limiting_label
+        return max_usage, assessment.admissible, limiting_label
 
     def _evaluate_real_load_candidate(
         self,
@@ -1932,7 +2278,7 @@ class FBDApp(QMainWindow):
         x_d = None
         if case.directional is not None:
             x_d = float(x_t) - float(case.directional.offset_mm)
-            if not (x_k < x_d < float(x_t)):
+            if tab.uses_real_loads_mode() and not (x_k < x_d < float(x_t)):
                 raise ValueError("Geometria invalida para apoyo direccional.")
 
         lift_load = tab.axis_lift_load(x_t_mm=float(x_t), x_d_mm=x_d)
@@ -1966,6 +2312,8 @@ class FBDApp(QMainWindow):
             ]
 
         max_usage, feasible, _limiting = self._real_load_candidate_usage(tab=tab, support_points=support_points)
+        assessment = evaluate_support_points(
+            [(pf.label, pf.x_mm) for pf in support_points], support_points, tab.reaction_limit_values())
         return RealLoadCandidate(
             x_t_mm=float(x_t),
             x_d_mm=x_d,
@@ -1974,6 +2322,7 @@ class FBDApp(QMainWindow):
             lift_load=lift_load,
             max_usage_pct=max_usage,
             feasible=feasible,
+            admissibility=assessment,
         )
 
     def _search_real_load_tandem_position(
@@ -2020,6 +2369,9 @@ class FBDApp(QMainWindow):
             feasible_count=len(feasible),
             candidate_count=len(candidates),
             limiting_label=limiting_label,
+            incompatible_count=sum(c.admissibility.incompatible for c in candidates),
+            overloaded_count=sum(c.admissibility.overloaded for c in candidates),
+            unaccredited_count=sum(c.admissibility.unaccredited for c in candidates),
         )
 
     def _solve_real_loads_equilibrium(
@@ -2030,6 +2382,7 @@ class FBDApp(QMainWindow):
         Lc: float,
     ) -> Tuple[EquilibriumResult, Optional[PointForce], Optional[ReactionsResult]]:
         search = self._search_real_load_tandem_position(tab=tab, case=case, Lc=float(Lc))
+        tab._position_search = search
         chosen = search.candidate
         reaction_result = chosen.reaction_result
 
@@ -2044,13 +2397,17 @@ class FBDApp(QMainWindow):
             ),
             (
                 "Busqueda x_t: "
-                f"{search.feasible_count}/{search.candidate_count} posiciones admisibles."
+                f"{search.feasible_count}/{search.candidate_count} posiciones admisibles. "
+                "Conteo referido exclusivamente a los controles de apoyos; enganche posterior por separado."
             ),
+            (f"Diagnóstico de posiciones: {search.incompatible_count} incompatibles; "
+             f"{search.overloaded_count} sobrecargadas; {search.unaccredited_count} no acreditadas "
+             "(motivos pueden coincidir)."),
         ]
         if search.feasible_count <= 0:
             notes.append(
-                "ATENCION: no se encontro posicion admisible; se muestra la mejor posicion no admisible "
-                "segun el criterio de menor uso maximo."
+                "ATENCION: no se encontro posicion admisible; se conserva un candidato diagnóstico "
+                "no admisible o no acreditado segun el criterio de menor uso maximo."
             )
         if search.limiting_label is not None:
             notes.append(f"Limite gobernante en la posicion elegida: {search.limiting_label}.")
@@ -2073,54 +2430,19 @@ class FBDApp(QMainWindow):
         self,
         tab: UnitTab,
         points: Sequence[PointForce],
+        active_supports=None,
     ) -> List[ReactionLimitUsage]:
         limits = tab.reaction_limit_values()
-        reactions = {pf.label: float(pf.value_user) for pf in points if pf.label in limits}
-        ordered_labels = ["Rp1", "Rd", "Rt", "Rp2"]
-        usages: List[ReactionLimitUsage] = []
-        for label in ordered_labels:
-            if label not in reactions:
-                continue
-            limit = limits.get(label)
-            if limit is None or float(limit) <= 0.0:
-                usages.append(
-                    ReactionLimitUsage(
-                        label=label,
-                        reaction_kg=float(reactions[label]),
-                        limit_kg=None if limit is None else float(limit),
-                        percent=None,
-                        exceeded=False,
-                    )
-                )
-                continue
-            percent = abs(float(reactions[label])) / float(limit) * 100.0
-            usages.append(
-                ReactionLimitUsage(
-                    label=label,
-                    reaction_kg=float(reactions[label]),
-                    limit_kg=float(limit),
-                    percent=percent,
-                    exceeded=percent > 100.0,
-                )
-            )
-        return usages
+        if active_supports is None:
+            cache = tab.get_cache()
+            active_supports = cache.active_supports if cache is not None else [
+                (pf.label, pf.x_mm) for pf in points if pf.label in limits and pf.label != "Rp2"]
+        return list(evaluate_support_points(active_supports, points, limits).supports)
 
     def _reaction_limit_note_lines(self, usages: Sequence[ReactionLimitUsage]) -> List[str]:
         if not usages:
             return []
-        lines = ["Uso de límites admisibles (Cargas reales):"]
-        for usage in usages:
-            if usage.limit_kg is None or usage.limit_kg <= 0.0 or usage.percent is None:
-                lines.append(
-                    f"  {usage.label}: {_fmt_plain(usage.reaction_kg, 1)} kg / límite no definido"
-                )
-            else:
-                lines.append(
-                    f"  {usage.label}: {_fmt_plain(usage.reaction_kg, 1)} kg / "
-                    f"límite {_fmt_plain(usage.limit_kg, 0)} kg - "
-                    f"{_fmt_plain(usage.percent, 1)} % del límite ({usage.status})"
-                )
-        return lines
+        return support_summary_lines(ReactionAdmissibility(tuple(usages)), fmt=ceil_text)
 
     def _compute_deflection_result(
         self,
@@ -2130,7 +2452,15 @@ class FBDApp(QMainWindow):
         supports: Optional[Tuple[float, float]],
         params: Optional[float],
         section_panel=None,
+        active_supports=(),
+        reactions_prescribed=False,
     ):
+        profile = section_panel.section_profile_snapshot() if section_panel is not None and len(active_supports) > 2 else None
+        restriction = historical_deflection_restriction(
+            active_supports=active_supports, prescribed=reactions_prescribed,
+            profile=profile, E_kgf_mm2=params, domain_mm=(0.0, float(beam_L_mm)))
+        if restriction is not None:
+            return restriction, ""
         if supports is None or params is None:
             return None
         xa, xb = float(supports[0]), float(supports[1])
@@ -2146,18 +2476,26 @@ class FBDApp(QMainWindow):
         i_source = ""
         if section_panel is not None:
             try:
-                i_profile = section_panel.build_inertia_profile_mm4(x)
+                i_profile = (profile.inertia_mm4(x) if profile is not None
+                             else section_panel.build_inertia_profile_mm4(x))
             except Exception:
                 i_profile = None
             if i_profile is not None:
                 i_input = i_profile
                 i_source = "tabla de secciones"
+                if len(active_supports) == 3:
+                    i_source += "; reacciones históricas con EI uniforme acreditado"
         if i_input is None:
             return None
         result = compute_total_deflection(x, M, E=e_val, I=i_input, supports=(xa, xb), camber_mid_mm=30.0)
         return result, i_source
 
     def _deflection_summary_text(self, result, i_source: str) -> str:
+        if isinstance(result, VariableEIResult):
+            return (f"{VARIABLE_EI_MODEL_LABEL}\nDeformación elástica: sin precurvatura.\n"
+                    f"Máximo |v| muestreado: {ceil_text(np.max(np.abs(result.elastic.v_mm)))} mm\n"
+                    f"Convergencia: sí; residuo de compatibilidad: {ceil_text(result.compatibility_residual_mm)} mm\n"
+                    "Límite de flecha: no evaluado. No comprueba contacto.")
         state = "OK" if result.ok else "EXCEDE"
         return (
             "Convexidad L/2: +30 mm\n"
@@ -2197,28 +2535,40 @@ class FBDApp(QMainWindow):
             return None
 
         result, i_source = payload
+        if isinstance(result, DeflectionUnavailable):
+            self.ax_defl.clear()
+            self.ax_defl.set_axis_off()
+            self.ax_defl.text(.5, .5, result.message, ha="center", va="center",
+                              wrap=True, transform=self.ax_defl.transAxes)
+            if summary_target is not None:
+                summary_target.clear_deflection_summary(result.message)
+                summary_target.section_panel.set_deflection_context(result)
+            return None
         line_def = render_deflection(self.ax_defl, result, y_zoom=1.0, xlim=xlim)
         if summary_target is not None:
-            summary_target.set_deflection_summary(self._deflection_summary_text(result, i_source), ok=bool(result.ok))
+            summary_target.set_deflection_summary(self._deflection_summary_text(result, i_source),
+                                                 ok=None if isinstance(result, VariableEIResult) else bool(result.ok))
             if hasattr(summary_target, "section_panel"):
                 summary_target.section_panel.set_deflection_context(result, i_source=i_source)
         return line_def
 
     def _save_axis_snapshot(self, ax, out_path: str, *, dpi: int = MEMORIA_EXPORT_IMAGE_DPI):
-        fig = self.fig
-        self._hide_diagram_hover()
-        self.canvas.draw()
+        fig = ax.figure
+        if fig is self.fig:
+            self._hide_diagram_hover()
+        fig.canvas.draw()
         renderer = fig.canvas.get_renderer()
         bbox = ax.get_tightbbox(renderer).transformed(fig.dpi_scale_trans.inverted())
         fig.savefig(out_path, dpi=int(dpi), bbox_inches=bbox)
 
     # Plotting
-    def _plot_triplet(self, cache: SessionCache, *, set_diag_on_tab: Optional[UnitTab] = None):
+    def _plot_triplet(self, cache: SessionCache, *, set_diag_on_tab: Optional[UnitTab] = None, preview=False):
         beam_plot, points, dists, moms = cache.beam_plot, cache.points, cache.dists, cache.moms
         xlim = _compute_x_view(beam_plot.L_mm, points, dists, moms)
 
         data = normalize_inputs(beam_plot, points, dists, moms)
-        render_fbd(self.ax_fbd, data, self._current_style(), y_zoom=1.0, xlim=xlim)
+        render_fbd(self.ax_fbd, data, self._current_style(), y_zoom=1.0, xlim=xlim,
+                   equivalent_load_label=cache.equivalent_q.label if cache.equivalent_q is not None else None)
         self.ax_fbd.set_xlabel("x [mm]")
         self.ax_fbd.tick_params(labelbottom=True)
 
@@ -2240,11 +2590,18 @@ class FBDApp(QMainWindow):
 
         defl_payload = None
         line_def = None
-        if set_diag_on_tab is not None and set_diag_on_tab.deflection_enabled():
+        if preview:
+            self.ax_defl.clear()
+            self.ax_defl.set_axis_off()
+            self.ax_defl.text(0.5, 0.5, "Deformada y verificación pendientes hasta soltar.",
+                             ha="center", va="center", transform=self.ax_defl.transAxes)
+        elif set_diag_on_tab is not None and set_diag_on_tab.deflection_enabled():
             defl_payload = self._compute_deflection_result(
                 diag=diag,
                 beam_L_mm=beam_plot.L_mm,
                 supports=cache.deflection_supports,
+                active_supports=cache.active_supports,
+                reactions_prescribed=cache.reactions_prescribed,
                 params=set_diag_on_tab.deflection_params(),
                 section_panel=set_diag_on_tab.section_panel,
             )
@@ -2264,11 +2621,34 @@ class FBDApp(QMainWindow):
             )
 
         self._setup_diagram_hover(line_v=line_v, line_m=line_m, line_def=line_def)
-        self.fig.subplots_adjust(left=0.07, right=0.985, top=0.96, bottom=0.06, hspace=0.65)
         self.canvas.draw_idle()
 
-        if set_diag_on_tab is not None:
+        if set_diag_on_tab is not None and not preview:
             set_diag_on_tab.set_diag(diag)
+
+    def _draw_undetermined_position(self, tab, case, Lc):
+        """Draw only known loads and support geometry; never fabricate reactions."""
+        self._clear_plot_canvas()
+        xt = float(tab.working_xt)
+        xd = xt - case.directional.offset_mm
+        beam = Beam(L_mm=xt + 2070.0 if tab.is_bitren else Lc)
+        points = list(case.point_forces)
+        if case.hitch is not None:
+            points.append(PointForce(case.hitch.label, case.hitch.x_mm, case.hitch.reaction_user))
+        base = tab._equivalent_base
+        xlim = _compute_x_view(beam.L_mm, points, base.solved_dist_loads, case.moments)
+        xlim = (min(xlim[0], xd), max(xlim[1], xt))
+        render_fbd(self.ax_fbd, normalize_inputs(beam, points, base.solved_dist_loads, case.moments),
+                   self._current_style(), y_zoom=1.0, xlim=xlim,
+                   equivalent_load_label=base.solved_dist_loads[-1].label)
+        for label, x in (("Perno", case.kingpin.x_mm), ("Direccional", xd), ("Tándem", xt)):
+            self.ax_fbd.plot([x], [0], marker="^", color="black", markersize=8)
+            self.ax_fbd.annotate(f"{label}: {format_position_ui(x)} mm", (x, 0),
+                                 xytext=(0, -30), textcoords="offset points", ha="center")
+        for ax in (self.ax_V, self.ax_M, self.ax_defl):
+            ax.text(0.5, 0.5, "No disponible: elija el modelo de reparto a posición fija.",
+                    ha="center", va="center", transform=ax.transAxes)
+        self.canvas.draw_idle()
 
     def _refresh_deflection_only(self, tab: UnitTab) -> bool:
         """Refresh deflection when the active solved state and V/M artists are reusable."""
@@ -2293,6 +2673,8 @@ class FBDApp(QMainWindow):
                 diag=diag,
                 beam_L_mm=cache.beam_plot.L_mm,
                 supports=cache.deflection_supports,
+                active_supports=cache.active_supports,
+                reactions_prescribed=cache.reactions_prescribed,
                 params=tab.deflection_params(),
                 section_panel=tab.section_panel,
             ) if enabled else None
@@ -2322,10 +2704,17 @@ class FBDApp(QMainWindow):
         self.canvas.draw_idle()
         return True
 
+    def _clear_invalid_reactions_plot(self):
+        if self.tabs.currentWidget() is self.tab_reactions:
+            self._clear_plot_canvas("Cálculo modificado o inválido: resultados anteriores no vigentes.")
+
     def _plot_reactions_tab(self, tab: SemiTrailerReactionsTab):
         state = tab.current_plot_state()
         if state is None:
-            tab.set_diag(None)
+            # Invalidation already withdrew the diagram. Preserve its pending
+            # state when an older redraw request arrives before the new solve.
+            if tab.get_diag() is not None:
+                tab.set_diag(None)
             self._clear_plot_canvas("Cálculo y verificación: complete datos válidos para calcular.")
             return
 
@@ -2335,7 +2724,7 @@ class FBDApp(QMainWindow):
         self.ax_fbd.set_xlabel("x [mm]")
         self.ax_fbd.tick_params(labelbottom=True)
 
-        diag = build_V_M(
+        diag = state.variable_result.diagram if state.variable_result is not None else build_V_M(
             beam_L_mm=state.beam.L_mm,
             point_forces=state.point_forces,
             dist_loads=state.dist_loads,
@@ -2361,11 +2750,14 @@ class FBDApp(QMainWindow):
                 ax.text(0.5, 0.5, title, ha="center", va="center", transform=ax.transAxes)
 
         defl_payload = None
-        if tab.deflection_enabled():
+        if state.variable_result is not None:
+            defl_payload = (state.variable_result, "Perfil explícito EI(x), conjunto completo")
+        elif tab.deflection_enabled():
             defl_payload = self._compute_deflection_result(
                 diag=diag,
                 beam_L_mm=state.beam.L_mm,
                 supports=tab.deflection_supports(),
+                active_supports=state.active_supports,
                 params=tab.deflection_params(),
                 section_panel=tab.section_panel,
             )
@@ -2378,10 +2770,16 @@ class FBDApp(QMainWindow):
         )
 
         self._setup_diagram_hover(line_v=line_v, line_m=line_m, line_def=line_def)
-        self.fig.subplots_adjust(left=0.07, right=0.985, top=0.96, bottom=0.06, hspace=0.65)
         self.canvas.draw_idle()
 
     def _replot_active_tab(self):
+        if self.active_tab() is self.tab_laboratory:
+            return
+        # Resize/redraw callbacks must not republish the pre-edit section while
+        # its visible token has not yet been confirmed (or cancelled).
+        if self._active_table_edit_pending():
+            self._redraw_timer.start(90)
+            return
         # An immediate full replot supersedes every queued full or partial request.
         self._redraw_timer.stop()
         self._scheduled_replot_kind = "full"
@@ -2392,9 +2790,11 @@ class FBDApp(QMainWindow):
             self._plot_reactions_tab(self.tab_reactions)
             return
         cache = tab.get_cache()
+        if tab._preview_pending:
+            return
         if cache is None:
-            if tab.view_mode() == "solved":
-                self._solve_for_tab(tab)
+            if not tab._validate_required_inputs():
+                self._solve_for_tab(tab, suggest=False, interactive=False)
             else:
                 self._plot_inputs_for_tab(tab)
             return
@@ -2403,7 +2803,7 @@ class FBDApp(QMainWindow):
     def _plot_inputs_for_tab(self, tab: UnitTab):
         try:
             beam, points, dists, moms, notes = tab.parse_inputs()
-            note = f"[{tab.title}] Vista: entradas (sin motor). Largo carrozable = {beam.L_mm:g} mm"
+            note = f"[{tab.title}] Vista: entradas (sin motor). Largo carrozable = {ceil_text(beam.L_mm)} mm"
             if notes:
                 note += "\nNotas:\n- " + "\n- ".join(notes)
 
@@ -2433,15 +2833,27 @@ class FBDApp(QMainWindow):
             tab.set_diag(None)
 
     # Solve equilibrium
-    def _solve_for_tab(self, tab: UnitTab):
+    def _solve_for_tab(self, tab: UnitTab, *, suggest=True, preview=False, interactive=True):
         try:
+            if interactive:
+                self._finish_export_edits(tab)
+            self._redraw_timer.stop()
+            tab._position_timer.stop()
             errors = tab._validate_required_inputs()
             if errors:
                 head = "No se puede resolver: hay datos requeridos incompletos.\n"
                 body = "\n".join([f"- {e}" for e in errors[:12]])
                 if len(errors) > 12:
                     body += f"\n- ... y {len(errors) - 12} más."
-                QMessageBox.warning(self, "Validación de entradas", head + body)
+                tab.set_cache(None)
+                tab.set_diag(None)
+                tab.set_note(head + body)
+                tab._working_solution = None
+                tab.tandem_position.status.setText(head + body)
+                if tab is self.active_tab():
+                    self._clear_plot_canvas("Entrada inválida. Corrija los campos indicados.")
+                if interactive:
+                    QMessageBox.warning(self, "Validación de entradas", head + body)
                 tab.set_reaction_limit_summary([])
                 return
 
@@ -2483,20 +2895,9 @@ class FBDApp(QMainWindow):
                 unknown_uniform=unknown_q,
             )
 
-            if tab.uses_real_loads_mode():
-                res, lift_load, reaction_result = self._solve_real_loads_equilibrium(
-                    tab=tab,
-                    case=case,
-                    Lc=float(Lc),
-                )
-            else:
-                geometry_res = solve_equilibrium(case)
-                res, lift_load, reaction_result = self._solve_final_equilibrium_with_axis_lift(
-                    tab=tab,
-                    case=case,
-                    base_result=geometry_res,
-                    beam_L_mm=float(float(geometry_res.x_t_mm) + 2070.0 if tab.is_bitren else Lc),
-                )
+            res, lift_load, reaction_result = self._resolve_working_position(
+                tab, case, Lc, suggest=suggest)
+            tab._working_solution = (res, lift_load, reaction_result)
 
             if tab.is_bitren:
                 L_viga_total = float(res.x_t_mm) + 2070.0
@@ -2505,11 +2906,17 @@ class FBDApp(QMainWindow):
 
             beam_plot = Beam(L_mm=L_viga_total)
 
-            support_positions = [float(kingpin.x_mm), float(res.x_t_mm)]
-            if res.x_d_mm is not None:
-                support_positions.append(float(res.x_d_mm))
-            if x_rp2_abs is not None:
-                support_positions.append(float(x_rp2_abs))
+            # Mirror the resolved branch, not the signs/magnitudes of reactions.
+            # Rp2 is a load; x_d may remain in res as geometry after axis lift.
+            active_supports = [(kingpin.label, float(kingpin.x_mm))]
+            if directional is not None and res.x_d_mm is not None and lift_load is None:
+                active_supports.append((directional.label, float(res.x_d_mm)))
+            active_supports.append((tandem.label, float(res.x_t_mm)))
+            # Equivalent inputs remain prescribed reactions, not independent
+            # capacities. Never certify a force against that same prescription.
+            admissibility = evaluate_support_points(
+                active_supports, res.solved_point_forces,
+                tab.reaction_limit_values() if tab.uses_real_loads_mode() else {})
 
             cache = SessionCache(
                 beam_plot=beam_plot,
@@ -2517,8 +2924,23 @@ class FBDApp(QMainWindow):
                 dists=res.solved_dist_loads,
                 moms=res.solved_moments,
                 note_text="",
-                deflection_supports=(min(support_positions), max(support_positions)),
+                # Two integration references, not compatibility of all constraints.
+                deflection_supports=(float(kingpin.x_mm), float(res.x_t_mm)),
+                active_supports=tuple(active_supports),
+                reactions_prescribed=not tab.uses_real_loads_mode() and reaction_result is None,
+                admissibility=admissibility,
+                equivalent_q=None if tab.uses_real_loads_mode() else res.solved_dist_loads[-1],
+                position_summary=self._position_summary(tab, res),
             )
+
+            self._show_position_reactions(tab, cache, res, preview=preview)
+            if preview:
+                tab.set_view_mode("solved")
+                tab.set_cache(cache)
+                tab.set_note(tab.tandem_position.status.text())
+                self._plot_triplet(cache, preview=True)
+                return
+            tab._preview_pending = False
 
             xlim = _compute_x_view(beam_plot.L_mm, cache.points, cache.dists, cache.moms)
             diag = build_V_M(
@@ -2543,34 +2965,46 @@ class FBDApp(QMainWindow):
                 f"Modo de carga = {tab.load_mode()}",
                 f"Largo carrozable = {_fmt_plain(Lc, 0)} mm",
                 f"Largo viga total = {_fmt_plain(L_viga_total, 0)} mm",
-                f"x_t = {_fmt_plain(float(res.x_t_mm), 0)} mm",
+                f"x_t = {format_position_ui(res.x_t_mm)} mm",
             ]
             if tab.uses_real_loads_mode():
                 note_lines.append("q equivalente automática = no aplicada")
-                note_lines.extend(res.notes)
+                note_lines.extend(reaction_notes_ui(
+                    res.notes, reaction_result.reacciones if reaction_result is not None else {}))
             else:
-                note_lines.append(f"q calculada = {_fmt_plain(res.q_user_kg_per_mm, 6)} kg/mm (en [0, L_carrozable])")
+                q_load = cache.equivalent_q
+                note_lines.append("Carga distribuida equivalente (q calculada): " + describe_equivalent_load(
+                    q_load.q_user, (q_load.x0_mm, q_load.x0_mm + q_load.Lq_mm), _fmt_plain))
             if tab.is_bitren and x_rp2_abs is not None:
                 note_lines.append(f"Bitren: x_Rp2_abs = {_fmt_plain(x_rp2_abs, 0)} mm")
             if res.x_d_mm is not None:
-                note_lines.append(f"x_d = {_fmt_plain(res.x_d_mm, 0)} mm")
+                note_lines.append(f"x_d = {format_position_ui(res.x_d_mm)} mm")
                 ui_dir_offset = tab.directional_offset_from_second_axis()
                 if ui_dir_offset is not None:
-                    note_lines.append(f"Offset direccional desde 2º eje = {_fmt_plain(ui_dir_offset, 0)} mm")
+                    note_lines.append(f"Offset direccional desde 2º eje = {format_position_ui(ui_dir_offset)} mm")
             lift_desc = tab.axis_lift_description(x_t_mm=float(res.x_t_mm), x_d_mm=res.x_d_mm)
             if lift_desc is not None:
                 note_lines.append(lift_desc)
-            reaction_limit_usages = self._reaction_limit_usages(tab, cache.points) if tab.uses_real_loads_mode() else []
+            reaction_limit_usages = list(admissibility.supports)
             note_lines.extend(self._reaction_limit_note_lines(reaction_limit_usages))
             if reaction_result is not None:
+                if case.hitch is not None:
+                    for pf in cache.points:
+                        if pf.label == case.hitch.label:
+                            note_lines.append(
+                                f"{pf.label}: carga transferida conocida y descendente sobre la primera unidad; "
+                                f"x={_fmt_plain(pf.x_mm, 0)} mm; P={_fmt_plain(pf.value_user, 2)} kg. "
+                                "Control independiente del enganche posterior detallado al final."
+                            )
                 if tab.uses_real_loads_mode():
                     note_lines.append("Reacciones resultantes de cargas reales:")
                 else:
-                    note_lines.append("Reacciones recalculadas con levante y apoyos fijos:")
+                    note_lines.append("Reacciones recalculadas a posición fija en los apoyos activos:")
+                active_labels = {label for label, _ in cache.active_supports}
                 for pf in cache.points:
-                    if pf.label in {"Rp1", "Rd", "Rt", "Rp2"}:
+                    if pf.label in active_labels:
                         note_lines.append(
-                            f"  {pf.label}: x={_fmt_plain(pf.x_mm, 0)} mm -> R={_fmt_plain(pf.value_user, 2)} kg"
+                            f"  {pf.label}: x={format_position_ui(pf.x_mm)} mm -> R={_fmt_plain(pf.value_user, 2)} kg"
                         )
 
             if maxs:
@@ -2602,6 +3036,10 @@ class FBDApp(QMainWindow):
                 for n in pnotes:
                     note_lines.append(f"- {n}")
 
+            transfer = tab.transfer_check(cache.points)
+            if transfer is not None:
+                note_lines.append(transfer.describe(_fmt_plain))
+            note_lines.extend(tab.weight_traceability(cache))
             note = "\n".join(note_lines)
             cache.note_text = note
 
@@ -2611,17 +3049,26 @@ class FBDApp(QMainWindow):
             tab.set_reaction_limit_summary(reaction_limit_usages)
 
             self._plot_triplet(cache, set_diag_on_tab=tab)
-            tab.section_panel.refresh_results_from_context()
 
         except Exception as e:
-            QMessageBox.critical(self, "Error", f"Error al resolver equilibrio: {e}")
+            # Expected geometry/model failures are visible at the tested position,
+            # including during a drag; never open a modal dialog per movement.
+            tab._working_solution = None
+            tab._preview_pending = preview
             tab.set_view_mode("inputs")
             tab.set_cache(None)
             tab.set_note(f"Error: {e}")
             tab.set_reaction_limit_summary([])
             tab.set_diag(None)
+            tab.tandem_position.status.setText(str(e).removeprefix("VALIDACION: "))
+            if tab is self.active_tab():
+                if isinstance(e, UndeterminedTandemReactions):
+                    self._draw_undetermined_position(tab, case, Lc)
+                else:
+                    self._clear_plot_canvas("Sin solución vigente: " + str(e))
+            if interactive and not isinstance(e, ValueError):
+                QMessageBox.critical(self, "Error", f"Error al resolver equilibrio: {e}")
 
-    # Exportar gráficos
     def _export_plots_jpg_1200_legacy(self):
         folder = QFileDialog.getExistingDirectory(self, "Seleccionar carpeta destino")
         if not folder:
@@ -2662,6 +3109,10 @@ class FBDApp(QMainWindow):
         if not folder:
             return
         try:
+            # A section edit may still be waiting for the deferred redraw.
+            tab = self.active_tab()
+            self._finish_export_edits(tab)
+            self._replot_active_tab()
             path_fbd = f"{folder}/FBD.jpg"
             path_v = f"{folder}/V.jpg"
             path_m = f"{folder}/M.jpg"
@@ -2670,15 +3121,78 @@ class FBDApp(QMainWindow):
             self._save_axis_snapshot(self.ax_fbd, path_fbd, dpi=1200)
             self._save_axis_snapshot(self.ax_V, path_v, dpi=1200)
             self._save_axis_snapshot(self.ax_M, path_m, dpi=1200)
-            self._save_axis_snapshot(self.ax_defl, path_defl, dpi=1200)
+            context = tab.section_panel._deflection_context or {}
+            if "vmin_mm" in context:
+                self._save_axis_snapshot(self.ax_defl, path_defl, dpi=1200)
+                deflection_message = f"- {path_defl}"
+            else:
+                deflection_message = ("No se genera ni actualiza Deformada.jpg: "
+                                      + context.get("reason", "sin deformación vigente."))
 
             QMessageBox.information(
                 self,
                 "ExportaciÃ³n",
-                f"Exportado:\n- {path_fbd}\n- {path_v}\n- {path_m}\n- {path_defl}",
+                f"Exportado:\n- {path_fbd}\n- {path_v}\n- {path_m}\n{deflection_message}",
             )
         except Exception as e:
             QMessageBox.critical(self, "ExportaciÃ³n", f"Error al exportar: {e}")
+
+    def _snapshot_section_for_export(self, source):
+        """Private section inputs, without live providers, results or edit timers."""
+        state = deepcopy(source.export_state())
+        # The persistence default for zero length is not an export calculation rule.
+        state["chapon_length_mm"] = float(source.n_chapon_length.value())
+        panel = SectionCheckPanel()
+        panel.mat_db = deepcopy(source.mat_db)
+        panel.n_beams = source.n_beams
+        panel.import_state(state)
+        for row in range(source.tbl.rowCount()):
+            for col in (source.COL_X, source.COL_HWEB):
+                panel.tbl.item(row, col).setText(_get_text(source.tbl, row, col))
+        for timer in panel.findChildren(QTimer):
+            timer.stop()
+        return panel
+
+    def _save_memoria_diagrams(self, tmpdir, cache, diag, deflection):
+        """Render only this export's solution; never read the visible axes."""
+        xlim = _compute_x_view(cache.beam_plot.L_mm, cache.points, cache.dists, cache.moms)
+        data = normalize_inputs(cache.beam_plot, cache.points, cache.dists, cache.moms)
+        renderers = [
+            ("FBD.jpg", lambda ax: render_fbd(ax, data, self._current_style(), y_zoom=1.0, xlim=xlim,
+                                            equivalent_load_label=cache.equivalent_q.label if cache.equivalent_q is not None else None)),
+            ("V.jpg", lambda ax: render_shear(ax, diag, y_zoom=1.0, xlim=xlim)),
+            ("M.jpg", lambda ax: render_moment(ax, diag, y_zoom=1.0, xlim=xlim)),
+        ]
+        if deflection is not None and not isinstance(deflection[0], DeflectionUnavailable):
+            renderers.append(("Deflection.jpg", lambda ax: render_deflection(ax, deflection[0], y_zoom=1.0, xlim=xlim)))
+        paths = {}
+        for name, render in renderers:
+            fig = plt.Figure(figsize=(10, 3.2))
+            FigureCanvasAgg(fig)
+            ax = fig.add_subplot(111)
+            try:
+                render(ax)
+                ax.set_xlabel("x [mm]")
+                paths[name] = os.path.join(tmpdir, name)
+                self._save_axis_snapshot(ax, paths[name])
+            finally:
+                fig.clear()
+        return paths
+
+    @staticmethod
+    def _finish_export_edits(tab):
+        # A button normally commits the table editor on focus loss. Also handle
+        # programmatic/shortcut export while that editor still owns the focus.
+        for table in (tab.tbl, tab.section_panel.tbl):
+            finish_table_edit(table)
+        for spin in tuple(getattr(tab, "_motor_editors", ())):
+            tab._normalize_spin_editor_text(spin)
+            tab._motor_editors.discard(spin)
+        for spin in tab.findChildren(FlexibleDoubleSpinBox):
+            if spin.isEnabled() and spin.input_value() is not None:
+                spin.interpretText()
+        if hasattr(tab, "tandem_position"):
+            tab.tandem_position.commit_edit(strict=True)
 
     def _save_text_schematic(self, path: str, title: str, lines: List[str]):
         fig = plt.Figure(figsize=(8, 3.2))
@@ -2712,11 +3226,10 @@ class FBDApp(QMainWindow):
                     mins.append((float(x[i]), float(V[i])))
             return maxs, mins
 
-        def _to_float_or_none(value: Any) -> Optional[float]:
-            return try_parse_user_float(str(value or ""))
-
         tab = self.tab_reactions
+        panel = None
         try:
+            self._finish_export_edits(tab)
             tab.recompute_now()
             loads, load_errors, _ = tab._build_loads()
             errors = tab._validate_geometry() + load_errors
@@ -2731,20 +3244,25 @@ class FBDApp(QMainWindow):
             state = tab.current_plot_state()
             reaction_result = tab._last_result
             if state is None or reaction_result is None:
-                raise ValueError("No hay una solución estructural disponible para exportar.")
+                raise ValueError("No hay una solución estructural disponible para exportar. " + tab.note_label.text())
 
-            self._plot_reactions_tab(tab)
-            diag = tab.get_diag()
+            panel = self._snapshot_section_for_export(tab.section_panel)
+            mode_index, mode_text = tab.mode.currentIndex(), tab.mode.currentText()
+            if state.variable_result is not None:
+                mode_text = VARIABLE_EI_MODEL_LABEL
+            limits = dict(tab._current_limits())
+            admissibility = tab._admissibility
+            deflection_params = tab.deflection_params()
+            header_defaults = deepcopy(tab.memoria_header or {})
             xlim = _compute_x_view(state.beam.L_mm, state.point_forces, state.dist_loads, state.moments)
-            if diag is None:
-                diag = build_V_M(
-                    beam_L_mm=state.beam.L_mm,
-                    point_forces=state.point_forces,
-                    dist_loads=state.dist_loads,
-                    moments=state.moments,
-                    x_start=xlim[0],
-                    x_end=xlim[1],
-                )
+            diag = state.variable_result.diagram if state.variable_result is not None else build_V_M(
+                beam_L_mm=state.beam.L_mm,
+                point_forces=state.point_forces,
+                dist_loads=state.dist_loads,
+                moments=state.moments,
+                x_start=xlim[0],
+                x_end=xlim[1],
+            )
 
             maxM, minM = self._find_local_extrema_kgcm(diag, xlim)
             maxV, minV = _extremos_V(diag, xlim)
@@ -2765,48 +3283,47 @@ class FBDApp(QMainWindow):
             tmpdir = tempfile.mkdtemp(prefix="semi_beam_docx_")
             try:
                 defl_payload = None
-                if tab.deflection_enabled():
+                if state.variable_result is not None:
+                    defl_payload = (state.variable_result, "Perfil explícito EI(x), conjunto completo")
+                elif deflection_params is not None:
                     defl_payload = self._compute_deflection_result(
                         diag=diag,
                         beam_L_mm=state.beam.L_mm,
-                        supports=tab.deflection_supports(),
-                        params=tab.deflection_params(),
-                        section_panel=tab.section_panel,
+                        supports=state.deflection_supports,
+                        active_supports=state.active_supports,
+                        params=deflection_params,
+                        section_panel=panel,
                     )
 
-                path_fbd = os.path.join(tmpdir, "FBD.jpg")
-                self._save_axis_snapshot(self.ax_fbd, path_fbd)
-                path_v = os.path.join(tmpdir, "V.jpg")
-                self._save_axis_snapshot(self.ax_V, path_v)
-                path_m = os.path.join(tmpdir, "M.jpg")
-                self._save_axis_snapshot(self.ax_M, path_m)
-                path_deflection = ""
-                if tab.deflection_enabled() and defl_payload is not None:
-                    path_deflection = os.path.join(tmpdir, "Deflection.jpg")
-                    self._save_axis_snapshot(self.ax_defl, path_deflection)
+                export_cache = SessionCache(
+                    beam_plot=state.beam, points=state.point_forces, dists=state.dist_loads,
+                    moms=state.moments, note_text="", active_supports=state.active_supports,
+                    deflection_supports=state.deflection_supports,
+                )
+                figures = self._save_memoria_diagrams(tmpdir, export_cache, diag, defl_payload)
+                path_fbd, path_v, path_m = (figures[name] for name in ("FBD.jpg", "V.jpg", "M.jpg"))
+                path_deflection = figures.get("Deflection.jpg", "")
 
-                try:
-                    tab.section_panel.tbl.clearFocus()
-                    tab.section_panel.set_moment_provider(lambda x_mm: float(diag.eval_M(float(x_mm))) / 10.0)
-                    tab.section_panel.set_shear_provider(lambda x_mm: float(diag.eval_V(float(x_mm))))
-                    if defl_payload is not None:
-                        defl_result, i_source = defl_payload
-                        tab.section_panel.set_deflection_context(defl_result, i_source=i_source)
-                    else:
-                        tab.section_panel.set_deflection_context(None)
-                    tab.section_panel.clear_results_only()
-                    tab.section_panel._recompute_all()
-                except Exception:
-                    pass
-                verification = tab.section_panel.build_verification_export_payload(tmpdir, dpi=300)
+                panel.set_moment_provider(lambda x_mm: float(diag.eval_M(float(x_mm))) / 10.0)
+                panel.set_shear_provider(lambda x_mm: float(diag.eval_V(float(x_mm))))
+                panel.set_longitudinal_context(diag, domain_mm=(0.0, float(state.beam.L_mm)))
+                if defl_payload is not None:
+                    defl_result, i_source = defl_payload
+                    panel.set_deflection_context(defl_result, i_source=i_source)
+                else:
+                    panel.set_deflection_context(None)
+                panel.clear_results_only()
+                panel.refresh_results_from_context()
+                panel._timer.stop()
+                verification = panel.build_verification_export_payload(tmpdir, dpi=300)
 
                 path_sec = os.path.join(tmpdir, "Secciones.jpg")
                 try:
-                    tab.section_panel.export_table_jpg(path_sec, dpi=MEMORIA_EXPORT_IMAGE_DPI)
+                    panel.export_table_jpg(path_sec, dpi=MEMORIA_EXPORT_IMAGE_DPI)
                 except Exception:
                     path_sec = ""
 
-                sec_data = tab.section_panel.extract_memoria_data()
+                sec_data = panel.extract_memoria_data()
                 sec_rows = list(sec_data.get("rows", []))
                 sec_imgs: Dict[str, str] = {}
                 for i, sec_name in enumerate(["A-A'", "B-B'", "C-C'", "D-D'", "E-E'"]):
@@ -2823,45 +3340,38 @@ class FBDApp(QMainWindow):
                     )
                     sec_imgs[f"sec_{chr(ord('a') + i)}"] = pth
 
-                if tab.mode.currentIndex() == 0:
-                    x_a = float(tab.x_a.value())
-                    x_b = float(tab.x_b.value())
+                if mode_index == 0:
+                    x_a, x_b = state.deflection_supports
                     apoyos = [
-                        ("RA", f"x={_fmt_plain(x_a, 0)} mm; R={_fmt_plain(float(reaction_result.reacciones.get('R_A', 0.0)), 2)} kg (calculada)"),
-                        ("RB", f"x={_fmt_plain(x_b, 0)} mm; R={_fmt_plain(float(reaction_result.reacciones.get('R_B', 0.0)), 2)} kg (calculada)"),
+                        ("RA", f"x={_fmt_export(x_a, 0)} mm; R={_fmt_export(float(reaction_result.reacciones.get('R_A', 0.0)), 2)} kg (calculada)"),
+                        ("RB", f"x={_fmt_export(x_b, 0)} mm; R={_fmt_export(float(reaction_result.reacciones.get('R_B', 0.0)), 2)} kg (calculada)"),
                     ]
                     dist_perno_mm = x_a
-                    peso_eje1_kg = float(reaction_result.reacciones.get("R_A", 0.0))
-                    peso_eje2_kg = float(reaction_result.reacciones.get("R_B", 0.0))
                     dist_eje1_mm = x_a
                     dist_eje2_mm = x_b
                     x_t_result = x_b
                     x_d_result = None
                     p_stab_long_lines = [
-                        f"x_A = {_fmt_plain(x_a, 0)} mm",
-                        f"x_B = {_fmt_plain(x_b, 0)} mm",
-                        f"ΣFy residual = {_fmt_plain(float(reaction_result.Fy_total_residual), 6)}",
+                        f"x_A = {_fmt_export(x_a, 0)} mm",
+                        f"x_B = {_fmt_export(x_b, 0)} mm",
+                        f"ΣFy residual = {_fmt_export(float(reaction_result.Fy_total_residual), 6)}",
                     ]
                 else:
-                    x_k = float(tab.x_k.value())
-                    x_t = float(tab.x_t.value())
-                    x_d = x_t - float(tab.offset.value())
+                    x_k, x_d, x_t = (position for _label, position in state.active_supports)
                     apoyos = [
-                        ("Rk", f"x={_fmt_plain(x_k, 0)} mm; R={_fmt_plain(float(reaction_result.reacciones.get('R_k', 0.0)), 2)} kg (calculada)"),
-                        ("Rd", f"x={_fmt_plain(x_d, 0)} mm; R={_fmt_plain(float(reaction_result.reacciones.get('R_d', 0.0)), 2)} kg (calculada)"),
-                        ("Rt", f"x={_fmt_plain(x_t, 0)} mm; R={_fmt_plain(float(reaction_result.reacciones.get('R_t', 0.0)), 2)} kg (calculada)"),
+                        ("Rk", f"x={_fmt_export(x_k, 0)} mm; R={_fmt_export(float(reaction_result.reacciones.get('R_k', 0.0)), 2)} kg (calculada)"),
+                        ("Rd", f"x={_fmt_export(x_d, 0)} mm; R={_fmt_export(float(reaction_result.reacciones.get('R_d', 0.0)), 2)} kg (calculada)"),
+                        ("Rt", f"x={_fmt_export(x_t, 0)} mm; R={_fmt_export(float(reaction_result.reacciones.get('R_t', 0.0)), 2)} kg (calculada)"),
                     ]
                     dist_perno_mm = x_k
-                    peso_eje1_kg = float(reaction_result.reacciones.get("R_d", 0.0))
-                    peso_eje2_kg = float(reaction_result.reacciones.get("R_t", 0.0))
                     dist_eje1_mm = x_d
                     dist_eje2_mm = x_t
                     x_t_result = x_t
                     x_d_result = x_d
                     p_stab_long_lines = [
-                        f"x_k = {_fmt_plain(x_k, 0)} mm",
-                        f"x_d = {_fmt_plain(x_d, 0)} mm",
-                        f"x_t = {_fmt_plain(x_t, 0)} mm",
+                        f"x_k = {_fmt_export(x_k, 0)} mm",
+                        f"x_d = {_fmt_export(x_d, 0)} mm",
+                        f"x_t = {_fmt_export(x_t, 0)} mm",
                     ]
 
                 p_stab_long = os.path.join(tmpdir, "stab_long.jpg")
@@ -2871,32 +3381,23 @@ class FBDApp(QMainWindow):
                     p_stab_lat,
                     "Estabilidad lateral (esquema)",
                     [
-                        f"Modo estructural: {tab.mode.currentText()}",
+                        f"Modo estructural: {mode_text}",
                         f"Cantidad de cargas ingresadas: {len(loads)}",
-                        f"ΣM0 residual = {_fmt_plain(float(reaction_result.M0_residual), 6)}",
+                        f"ΣM0 residual = {_fmt_export(float(reaction_result.M0_residual), 6)}",
                     ],
                 )
-
-                apoyos = [
-                    ("Rp1", f"x={_fmt_plain(case.kingpin.x_mm, 0)} mm; R={_fmt_plain(_point_value(res.solved_point_forces, 'Rp1', case.kingpin.reaction_user), 2)} kg"),
-                    ("Rt", f"x={_fmt_plain(res.x_t_mm, 0)} mm; R={_fmt_plain(_point_value(res.solved_point_forces, 'Rt', case.tandem.reaction_user), 2)} kg"),
-                ]
-                if case.hitch is not None and lift_load is None:
-                    apoyos.append(("Rp2", f"x={_fmt_plain(case.hitch.x_mm, 0)} mm; R={_fmt_plain(_point_value(res.solved_point_forces, 'Rp2', case.hitch.reaction_user), 2)} kg"))
-                if case.directional is not None and lift_load is None:
-                    apoyos.append(("Rd", f"x={_fmt_plain(res.x_d_mm, 0) if res.x_d_mm is not None else '-'} mm; R={_fmt_plain(_point_value(res.solved_point_forces, 'Rd', case.directional.reaction_user), 2)} kg"))
 
                 cargas = []
                 for load in loads:
                     if isinstance(load, PointForce):
-                        cargas.append((load.label, f"P: x={_fmt_plain(load.x_mm, 0)} mm; P={_fmt_plain(load.value_user, 2)} kg"))
+                        cargas.append((load.label, f"P: x={_fmt_export(load.x_mm, 0)} mm; P={_fmt_export(load.value_user, 2)} kg"))
                     elif isinstance(load, DistUniform):
-                        cargas.append((load.label, f"q: x0={_fmt_plain(load.x0_mm, 0)} mm; L={_fmt_plain(load.Lq_mm, 0)} mm; q={_fmt_plain(load.q_user, 6)} kg/mm"))
+                        cargas.append((load.label, f"q: x0={_fmt_export(load.x0_mm, 6)} mm; L={_fmt_export(load.Lq_mm, 6)} mm; q={_fmt_export(load.q_user, 6)} kg/mm"))
                     elif isinstance(load, PointMoment):
-                        cargas.append((load.label, f"M: x={_fmt_plain(load.x_mm, 0)} mm; M={_fmt_plain(load.M_user_kgmm, 2)} kg·mm"))
+                        cargas.append((load.label, f"M: x={_fmt_export(load.x_mm, 0)} mm; M={_fmt_export(load.M_user_kgmm, 2)} kg·mm"))
 
                 resultados = MemoriaResultados(
-                    q_user_kgmm=0.0,
+                    q_user_kgmm=None,
                     x_t_mm=float(x_t_result),
                     x_d_mm=float(x_d_result) if x_d_result is not None else None,
                     residual_Fy=float(reaction_result.Fy_total_residual),
@@ -2904,10 +3405,10 @@ class FBDApp(QMainWindow):
                     extremos_V=[("MAX", float(x), float(v)) for x, v in maxV] + [("MIN", float(x), float(v)) for x, v in minV],
                     extremos_M=[("MAX", float(x), float(v)) for x, v in maxM] + [("MIN", float(x), float(v)) for x, v in minM],
                 )
-                if defl_payload is not None:
+                if defl_payload is not None and state.variable_result is None and not isinstance(defl_payload[0], DeflectionUnavailable):
                     defl_result, i_source = defl_payload
                     resultados = MemoriaResultados(
-                        q_user_kgmm=0.0,
+                        q_user_kgmm=None,
                         x_t_mm=float(x_t_result),
                         x_d_mm=float(x_d_result) if x_d_result is not None else None,
                         residual_Fy=float(reaction_result.Fy_total_residual),
@@ -2926,35 +3427,13 @@ class FBDApp(QMainWindow):
                     unidad=unidad_titulo,
                     L_carrozable_mm=float(state.beam.L_mm),
                     L_viga_total_mm=float(state.beam.L_mm),
-                    descripcion_config=tab.mode.currentText(),
+                    descripcion_config=mode_text,
+                    modo_carga="Cargas aplicadas; reacciones calculadas",
+                    admissibility=admissibility,
+                    capacidades=[(name, f"{_fmt_export(value, 2)} kg") for name, value in limits.items()],
                     apoyos=apoyos,
                     cargas=cargas,
                 )
-
-                fs_vals: List[float] = []
-                flex_rows = []
-                for row in sec_rows:
-                    fs = _to_float_or_none(row.get("FS"))
-                    if fs is not None:
-                        fs_vals.append(fs)
-                    flex_rows.append(
-                        {
-                            "sec": row.get("sec", ""),
-                            "M_kgcm": _to_float_or_none(row.get("M_kgcm")) or 0.0,
-                            "sigma_max": _to_float_or_none(row.get("sigma_max")) or 0.0,
-                            "Wreq_cm3": _to_float_or_none(row.get("Wreq_cm3")) or 0.0,
-                            "Wcrit_cm3": _to_float_or_none(row.get("Wcrit_cm3")) or 0.0,
-                            "FS": _to_float_or_none(row.get("FS")) or 0.0,
-                        }
-                    )
-
-                sigma_candidates = [
-                    _to_float_or_none(sec_data.get("sigma_top_kgcm2")),
-                    _to_float_or_none(sec_data.get("sigma_bot_kgcm2")),
-                    _to_float_or_none(sec_data.get("sigma_web_kgcm2")),
-                ]
-                sigma_candidates = [sigma for sigma in sigma_candidates if sigma is not None]
-                fy_kgcm2 = min(sigma_candidates) if sigma_candidates else 0.0
 
                 seccion = MemoriaSeccion(
                     materiales=[
@@ -2968,7 +3447,7 @@ class FBDApp(QMainWindow):
                     tabla=[],
                 )
 
-                dlg = MemoriaHeaderDialog(self, defaults=dict(tab.memoria_header or {}))
+                dlg = MemoriaHeaderDialog(self, defaults=header_defaults)
                 if dlg.exec() != QDialog.DialogCode.Accepted:
                     return
                 hdr = dlg.values_dict()
@@ -2994,17 +3473,10 @@ class FBDApp(QMainWindow):
                 }
                 extras = {
                     "dist_perno_mm": dist_perno_mm,
-                    "peso_eje1_kg": peso_eje1_kg,
-                    "peso_eje2_kg": peso_eje2_kg,
                     "dist_eje1_mm": dist_eje1_mm,
                     "dist_eje2_mm": dist_eje2_mm,
                     "mmax_kgcm": float(mmax_kgcm),
                     "mmax_x_mm": float(mmax_x_mm),
-                    "alas": f"{sec_data.get('material_top', '')} / {sec_data.get('material_bot', '')}",
-                    "alma": str(sec_data.get("material_web", "")),
-                    "fy_kgcm2": float(fy_kgcm2),
-                    "fs_min_real": min(fs_vals) if fs_vals else 0.0,
-                    "flex_rows": flex_rows[:5],
                 }
 
                 export_memoria_docx(
@@ -3026,13 +3498,21 @@ class FBDApp(QMainWindow):
                     pass
         except Exception as e:
             QMessageBox.critical(self, "Memoria de cálculo", f"Error al generar DOCX: {e}")
+        finally:
+            if panel is not None:
+                for timer in panel.findChildren(QTimer):
+                    timer.stop()
+                panel.close()
+                panel.deleteLater()
 
     def _export_memoria_docx(self):
         tab = self.active_tab()
         if tab is self.tab_reactions:
             self._export_reactions_memoria_docx()
             return
+        panel = None
         try:
+            self._finish_export_edits(tab)
             errors = tab._validate_required_inputs()
             if errors:
                 head = "No se puede exportar DOCX: hay datos requeridos incompletos.\n"
@@ -3042,7 +3522,21 @@ class FBDApp(QMainWindow):
                 QMessageBox.warning(self, "Validación de entradas", head + body)
                 return
 
+            if tab._working_solution is None or tab._preview_pending or tab.get_cache() is None:
+                self._solve_for_tab(tab, suggest=False, interactive=False)
+            if tab._working_solution is None:
+                QMessageBox.warning(self, "Sin solución vigente", tab.tandem_position.status.text())
+                return
+            panel = self._snapshot_section_for_export(tab.section_panel)
+            design_context = tab.design_context()
             config_txt = tab.cmb_config.currentText()
+            config_txt += "\n" + tab.axis_lift_context_description()
+            load_mode = tab.load_mode()
+            real_loads = tab.uses_real_loads_mode()
+            unidad_titulo = tab.title
+            deflection_params = tab.deflection_params()
+            header_cache = tab.get_cache()
+            header_defaults = deepcopy(header_cache.memoria_header if header_cache else {})
             Lc = float(_spin_value_or_none(tab.Lc))
             beam_motor, pforces, dloads, moms, _ = tab.parse_inputs()
 
@@ -3080,23 +3574,22 @@ class FBDApp(QMainWindow):
                 hitch=hitch,
                 unknown_uniform=UnknownUniformLoad(label="q", span_start_mm=0.0, span_len_mm=Lc),
             )
-            if tab.uses_real_loads_mode():
-                res, lift_load, reaction_result = self._solve_real_loads_equilibrium(
-                    tab=tab,
-                    case=case,
-                    Lc=float(Lc),
-                )
-            else:
-                geometry_res = solve_equilibrium(case)
-                res, lift_load, reaction_result = self._solve_final_equilibrium_with_axis_lift(
-                    tab=tab,
-                    case=case,
-                    base_result=geometry_res,
-                    beam_L_mm=float(float(geometry_res.x_t_mm) + 2070.0 if tab.is_bitren else Lc),
-                )
+            res, lift_load, reaction_result = deepcopy(tab._working_solution)
 
             L_viga_total = float(res.x_t_mm) + 2070.0 if tab.is_bitren else float(Lc)
             beam_plot = Beam(L_mm=L_viga_total)
+            active_supports = [(case.kingpin.label, float(case.kingpin.x_mm))]
+            if case.directional is not None and res.x_d_mm is not None and lift_load is None:
+                active_supports.append((case.directional.label, float(res.x_d_mm)))
+            active_supports.append((case.tandem.label, float(res.x_t_mm)))
+            export_cache = SessionCache(
+                beam_plot=beam_plot, points=res.solved_point_forces, dists=res.solved_dist_loads,
+                moms=res.solved_moments, note_text="", active_supports=tuple(active_supports),
+                deflection_supports=(float(case.kingpin.x_mm), float(res.x_t_mm)),
+                reactions_prescribed=not real_loads and reaction_result is None,
+                equivalent_q=None if real_loads else res.solved_dist_loads[-1],
+                position_summary=header_cache.position_summary,
+            )
             xlim = _compute_x_view(beam_plot.L_mm, res.solved_point_forces, res.solved_dist_loads, res.solved_moments)
             diag = build_V_M(
                 beam_L_mm=beam_plot.L_mm,
@@ -3113,7 +3606,7 @@ class FBDApp(QMainWindow):
             else:
                 mmax_x_mm, mmax_kgcm = 0.0, 0.0
 
-            default_name = f"Memoria - {tab.title} - {datetime.now().strftime('%Y%m%d')}.docx"
+            default_name = f"Memoria - {unidad_titulo} - {datetime.now().strftime('%Y%m%d')}.docx"
             path, _ = QFileDialog.getSaveFileName(self, "Exportar memoria de cálculo", default_name, "Word (*.docx)")
             if not path:
                 return
@@ -3123,47 +3616,40 @@ class FBDApp(QMainWindow):
             tmpdir = tempfile.mkdtemp(prefix="semi_beam_docx_")
             try:
                 defl_payload = None
-                if tab.deflection_enabled():
+                if deflection_params is not None:
                     defl_payload = self._compute_deflection_result(
                         diag=diag,
                         beam_L_mm=beam_plot.L_mm,
-                        supports=tab.deflection_supports(),
-                        params=tab.deflection_params(),
-                        section_panel=tab.section_panel,
+                        supports=export_cache.deflection_supports,
+                        active_supports=export_cache.active_supports,
+                        reactions_prescribed=export_cache.reactions_prescribed,
+                        params=deflection_params,
+                        section_panel=panel,
                     )
-                path_fbd = os.path.join(tmpdir, "FBD.jpg")
-                self._save_axis_snapshot(self.ax_fbd, path_fbd)
-                path_v = os.path.join(tmpdir, "V.jpg")
-                self._save_axis_snapshot(self.ax_V, path_v)
-                path_m = os.path.join(tmpdir, "M.jpg")
-                self._save_axis_snapshot(self.ax_M, path_m)
-                path_deflection = ""
-                if tab.deflection_enabled() and defl_payload is not None:
-                    path_deflection = os.path.join(tmpdir, "Deflection.jpg")
-                    self._save_axis_snapshot(self.ax_defl, path_deflection)
+                figures = self._save_memoria_diagrams(tmpdir, export_cache, diag, defl_payload)
+                path_fbd, path_v, path_m = (figures[name] for name in ("FBD.jpg", "V.jpg", "M.jpg"))
+                path_deflection = figures.get("Deflection.jpg", "")
 
-                try:
-                    tab.section_panel.tbl.clearFocus()
-                    tab.section_panel.set_moment_provider(lambda x_mm: float(diag.eval_M(float(x_mm))) / 10.0)
-                    tab.section_panel.set_shear_provider(lambda x_mm: float(diag.eval_V(float(x_mm))))
-                    if defl_payload is not None:
-                        defl_result, i_source = defl_payload
-                        tab.section_panel.set_deflection_context(defl_result, i_source=i_source)
-                    else:
-                        tab.section_panel.set_deflection_context(None)
-                    tab.section_panel.clear_results_only()
-                    tab.section_panel._recompute_all()
-                except Exception:
-                    pass
-                verification = tab.section_panel.build_verification_export_payload(tmpdir, dpi=300)
+                panel.set_moment_provider(lambda x_mm: float(diag.eval_M(float(x_mm))) / 10.0)
+                panel.set_shear_provider(lambda x_mm: float(diag.eval_V(float(x_mm))))
+                panel.set_longitudinal_context(diag, domain_mm=(0.0, float(beam_plot.L_mm)))
+                if defl_payload is not None:
+                    defl_result, i_source = defl_payload
+                    panel.set_deflection_context(defl_result, i_source=i_source)
+                else:
+                    panel.set_deflection_context(None)
+                panel.clear_results_only()
+                panel.refresh_results_from_context()
+                panel._timer.stop()
+                verification = panel.build_verification_export_payload(tmpdir, dpi=300)
 
                 path_sec = os.path.join(tmpdir, "Secciones.jpg")
                 try:
-                    tab.section_panel.export_table_jpg(path_sec, dpi=MEMORIA_EXPORT_IMAGE_DPI)
+                    panel.export_table_jpg(path_sec, dpi=MEMORIA_EXPORT_IMAGE_DPI)
                 except Exception:
                     path_sec = ""
 
-                sec_data = tab.section_panel.extract_memoria_data()
+                sec_data = panel.extract_memoria_data()
                 sec_rows = sec_data.get("rows", [])
                 sec_imgs: Dict[str, str] = {}
                 for i, sec_name in enumerate(["A-A'", "B-B'", "C-C'", "D-D'", "E-E'"]):
@@ -3185,13 +3671,13 @@ class FBDApp(QMainWindow):
                     p_stab_long,
                     "Estabilidad longitudinal (esquema)",
                     [
-                        f"x_t = {_fmt_plain(float(res.x_t_mm), 0)} mm",
-                        f"x_d = {_fmt_plain(float(res.x_d_mm), 0) if res.x_d_mm is not None else '-'} mm",
-                        f"modo = {tab.load_mode()}",
+                        f"x_t = {format_position_mm(res.x_t_mm)} mm",
+                        f"x_d = {format_position_mm(res.x_d_mm) if res.x_d_mm is not None else '-'} mm",
+                        f"modo = {load_mode}",
                         (
                             "q equivalente = no aplicada"
-                            if tab.uses_real_loads_mode()
-                            else f"q = {_fmt_plain(float(res.q_user_kg_per_mm), 6)} kg/mm"
+                            if real_loads
+                            else f"q = {_fmt_export(float(res.q_user_kg_per_mm), 6)} kg/mm"
                         ),
                     ],
                 )
@@ -3201,46 +3687,44 @@ class FBDApp(QMainWindow):
                     "Estabilidad lateral (esquema)",
                     [
                         "Modelo simplificado por simetría",
-                        "Sección tipo I verificada por flexión",
-                        "FS según tabla de chequeo",
+                        "Consultar la verificación de sección",
+                        "Este esquema no evalúa estabilidad lateral",
                     ],
                 )
 
+                reaction_kind = "reacción prescrita" if export_cache.reactions_prescribed else "reacción calculada"
                 apoyos = [
-                    ("Rp1", f"x={_fmt_plain(case.kingpin.x_mm, 0)} mm; R={_fmt_plain(case.kingpin.reaction_user, 2)} kg (usuario)"),
-                    ("Rt", f"x∈[{_fmt_plain(case.tandem.x_min_mm, 0)}, {_fmt_plain(case.tandem.x_max_mm, 0)}] mm; R={_fmt_plain(case.tandem.reaction_user, 2)} kg (usuario)"),
+                    (label, f"x={format_position_mm(position)} mm; R={_fmt_export(_point_value(res.solved_point_forces, label), 2)} kg ({reaction_kind})")
+                    for label, position in export_cache.active_supports
                 ]
-                if case.hitch is not None:
-                    apoyos.append(("Rp2", f"x={_fmt_plain(case.hitch.x_mm, 0)} mm; R={_fmt_plain(case.hitch.reaction_user, 2)} kg (usuario)"))
-                if case.directional is not None:
-                    apoyos.append((
-                        "Rd",
-                        "offset desde 2º eje="
-                        f"{_fmt_plain(tab.directional_offset_from_second_axis(), 0)} mm; "
-                        f"offset interno x_t={_fmt_plain(case.directional.offset_mm, 0)} mm; "
-                        f"R={_fmt_plain(case.directional.reaction_user, 2)} kg (usuario)",
-                    ))
+                reaction_inputs = [
+                    (support.label, f"{_fmt_export(support.reaction_user, 2)} kg")
+                    for support in (case.kingpin, case.directional, case.tandem) if support is not None
+                ]
 
                 cargas = []
+                if case.hitch is not None:
+                    cargas.append(("Rp2", f"Carga transferida descendente: x={format_position_mm(case.hitch.x_mm)} mm; P={_fmt_export(case.hitch.reaction_user, 2)} kg. No es apoyo ni cálculo acoplado de ambas unidades."))
                 for pf in case.point_forces:
-                    cargas.append((pf.label, f"P: x={_fmt_plain(pf.x_mm, 0)} mm; P={_fmt_plain(pf.value_user, 2)} kg"))
+                    cargas.append((pf.label, f"P: x={format_position_mm(pf.x_mm)} mm; P={_fmt_export(pf.value_user, 2)} kg"))
                 if lift_load is not None:
                     cargas.append((
                         lift_load.label,
                         (
-                            f"Levante automatico: x={_fmt_plain(lift_load.x_mm, 0)} mm; "
-                            f"P={_fmt_plain(lift_load.value_user, 2)} kg descendente. "
-                            "No modifica la posicion calculada del tandem; las reacciones se recalculan "
-                            "con apoyos fijos para evaluar esfuerzos."
+                            f"Levante automatico: x={format_position_mm(lift_load.x_mm)} mm; "
+                            f"P={_fmt_export(lift_load.value_user, 2)} kg descendente. "
                         ),
                     ))
                 for dl in case.dist_loads:
-                    cargas.append((dl.label, f"q: x0={_fmt_plain(dl.x0_mm, 0)} mm; L={_fmt_plain(dl.Lq_mm, 0)} mm; q={_fmt_plain(dl.q_user, 6)} kg/mm"))
+                    cargas.append((dl.label, f"q: x0={format_position_mm(dl.x0_mm)} mm; L={format_position_mm(dl.Lq_mm)} mm; q={_fmt_export(dl.q_user, 6)} kg/mm"))
                 for pm in case.moments:
-                    cargas.append((pm.label, f"M: x={_fmt_plain(pm.x_mm, 0)} mm; M={_fmt_plain(pm.M_user_kgmm, 2)} kg·mm"))
+                    cargas.append((pm.label, f"M: x={format_position_mm(pm.x_mm)} mm; M={_fmt_export(pm.M_user_kgmm, 2)} kg·mm"))
 
+                q_load = export_cache.equivalent_q
+                q_span = None if q_load is None else (q_load.x0_mm, q_load.x0_mm + q_load.Lq_mm)
                 resultados = MemoriaResultados(
-                    q_user_kgmm=float(res.q_user_kg_per_mm),
+                    q_user_kgmm=None if real_loads else float(res.q_user_kg_per_mm),
+                    q_span_mm=q_span,
                     x_t_mm=float(res.x_t_mm),
                     x_d_mm=float(res.x_d_mm) if res.x_d_mm is not None else None,
                     residual_Fy=float(res.residual_Fy),
@@ -3248,10 +3732,11 @@ class FBDApp(QMainWindow):
                     extremos_V=[],
                     extremos_M=[("MAX", float(x), float(v)) for x, v in maxM] + [("MIN", float(x), float(v)) for x, v in minM],
                 )
-                if defl_payload is not None:
+                if defl_payload is not None and not isinstance(defl_payload[0], DeflectionUnavailable):
                     defl_result, i_source = defl_payload
                     resultados = MemoriaResultados(
-                        q_user_kgmm=float(res.q_user_kg_per_mm),
+                        q_user_kgmm=None if real_loads else float(res.q_user_kg_per_mm),
+                        q_span_mm=q_span,
                         x_t_mm=float(res.x_t_mm),
                         x_d_mm=float(res.x_d_mm) if res.x_d_mm is not None else None,
                         residual_Fy=float(res.residual_Fy),
@@ -3266,41 +3751,23 @@ class FBDApp(QMainWindow):
                         i_source=str(i_source),
                     )
                 caso = MemoriaCaso(
-                    unidad=tab.title,
+                    unidad=unidad_titulo,
                     L_carrozable_mm=float(Lc),
                     L_viga_total_mm=float(L_viga_total),
                     descripcion_config=config_txt,
+                    modo_carga=load_mode,
+                    position_summary=export_cache.position_summary,
+                    admissibility=evaluate_support_points(
+                        export_cache.active_supports, res.solved_point_forces,
+                        {support.label: support.reaction_user for support in
+                         (case.kingpin, case.directional, case.tandem) if support is not None} if real_loads else {}),
+                    capacidades=reaction_inputs if real_loads else [],
+                    reacciones_impuestas=[] if real_loads else reaction_inputs,
+                    transfer_check=tab.transfer_check(res.solved_point_forces, context=design_context),
+                    weight_traceability=tab.weight_traceability(export_cache, context=design_context, fmt=_fmt_export),
                     apoyos=apoyos,
                     cargas=cargas,
                 )
-
-                fs_vals: List[float] = []
-                flex_rows = []
-                for r in sec_rows:
-                    def _fv(key: str) -> Optional[float]:
-                        return try_parse_user_float(str(r.get(key, "") or ""))
-                    fs = _fv("FS")
-                    if fs is not None:
-                        fs_vals.append(fs)
-                    flex_rows.append({
-                        "sec": r.get("sec", ""),
-                        "M_kgcm": _fv("M_kgcm") or 0.0,
-                        "sigma_max": _fv("sigma_max") or 0.0,
-                        "Wreq_cm3": _fv("Wreq_cm3") or 0.0,
-                        "Wcrit_cm3": _fv("Wcrit_cm3") or 0.0,
-                        "FS": _fv("FS") or 0.0,
-                    })
-
-                def _f_or_none(v: Any) -> Optional[float]:
-                    return try_parse_user_float(str(v))
-
-                sigma_candidates = [
-                    _f_or_none(sec_data.get("sigma_top_kgcm2")),
-                    _f_or_none(sec_data.get("sigma_bot_kgcm2")),
-                    _f_or_none(sec_data.get("sigma_web_kgcm2")),
-                ]
-                sigma_candidates = [s for s in sigma_candidates if s is not None]
-                fy_kgcm2 = min(sigma_candidates) if sigma_candidates else 0.0
 
                 seccion = MemoriaSeccion(
                     materiales=[
@@ -3314,16 +3781,15 @@ class FBDApp(QMainWindow):
                     tabla=[],
                 )
 
-                cache = tab.get_cache()
-                dlg = MemoriaHeaderDialog(self, defaults=cache.memoria_header if cache else {})
+                dlg = MemoriaHeaderDialog(self, defaults=header_defaults)
                 if dlg.exec() != QDialog.DialogCode.Accepted:
                     return
                 hdr = dlg.values_dict()
-                if cache is not None:
-                    cache.memoria_header = hdr
+                if header_cache is not None:
+                    header_cache.memoria_header = hdr
 
                 header = MemoriaHeader(
-                    titulo=f"Memoria de Cálculo — {tab.title}",
+                    titulo=f"Memoria de Cálculo — {unidad_titulo}",
                     cliente_proyecto=" - ".join([x for x in [hdr.get("cliente", ""), hdr.get("proyecto", "")] if x]).strip(),
                     autor=hdr.get("autor", ""),
                     fecha=datetime.now(),
@@ -3341,21 +3807,12 @@ class FBDApp(QMainWindow):
                     "stab_lat": p_stab_lat,
                 }
 
-                peso_eje1 = float(_spin_value_or_none(tab.Rd)) if tab._config_uses_directional() else float(_spin_value_or_none(tab.Rt))
-                peso_eje2 = float(_spin_value_or_none(tab.Rt)) if tab._config_uses_directional() else 0.0
                 extras = {
-                    "dist_perno_mm": float(_spin_value_or_none(tab.x_front_or_kp)),
-                    "peso_eje1_kg": peso_eje1,
-                    "peso_eje2_kg": peso_eje2,
+                    "dist_perno_mm": float(case.kingpin.x_mm),
                     "dist_eje1_mm": float(res.x_d_mm) if res.x_d_mm is not None else float(res.x_t_mm),
                     "dist_eje2_mm": float(res.x_t_mm),
                     "mmax_kgcm": float(mmax_kgcm),
                     "mmax_x_mm": float(mmax_x_mm),
-                    "alas": f"{sec_data.get('material_top','')} / {sec_data.get('material_bot','')}",
-                    "alma": str(sec_data.get("material_web", "")),
-                    "fy_kgcm2": float(fy_kgcm2),
-                    "fs_min_real": min(fs_vals) if fs_vals else 0.0,
-                    "flex_rows": flex_rows[:5],
                 }
 
                 export_memoria_docx(
@@ -3377,6 +3834,12 @@ class FBDApp(QMainWindow):
                     pass
         except Exception as e:
             QMessageBox.critical(self, "Memoria de cálculo", f"Error al generar DOCX: {e}")
+        finally:
+            if panel is not None:
+                for timer in panel.findChildren(QTimer):
+                    timer.stop()
+                panel.close()
+                panel.deleteLater()
 
 def main():
     app = QApplication(sys.argv)

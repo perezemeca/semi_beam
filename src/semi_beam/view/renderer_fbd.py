@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import math
+from semi_beam.ui.number_presentation import ceil_text, integer_axes
+
 from typing import Optional, Tuple, List, Dict
 
 import numpy as np
@@ -16,10 +17,6 @@ from semi_beam.view.style import RenderStyle
 # -------------------------
 # Helpers generales
 # -------------------------
-def _ceil_mm(x: float) -> int:
-    return int(math.ceil(float(x)))
-
-
 def _clamp(v: float, lo: float, hi: float) -> float:
     return float(min(max(v, lo), hi))
 
@@ -311,11 +308,13 @@ def render_fbd(
     style: RenderStyle,
     y_zoom: float = 1.0,
     xlim: Optional[Tuple[float, float]] = None,
+    equivalent_load_label: Optional[str] = None,
 ):
     L_total = float(data.beam.L_mm)
     L_car = float(_find_carrozable_end_mm(data))
 
     ax.clear()
+    integer_axes(ax)
     ax._smart_label_bboxes = []
 
     arrow_h = (style.arrow_height_pctL / 100.0) * L_total
@@ -363,7 +362,10 @@ def render_fbd(
             n_lines = max(3, int((x2 - x1) / (max(L_total, 1.0) / 30.0)))
             xs = np.linspace(x1, x2, n_lines)
             for xi in xs:
-                _draw_arrow(ax, float(xi), -dist_h, 0.0, style)
+                # Only the explicitly identified automatic zero load loses its
+                # arrows. Keep its interval/label and all manual-load behavior.
+                if not (label == equivalent_load_label and w_up == 0):
+                    _draw_arrow(ax, float(xi), -dist_h, 0.0, style)
 
 
     # Puntuales
@@ -448,7 +450,7 @@ def render_fbd(
     top_labels: List[dict] = []
     bottom_labels: List[dict] = []
     for dl in data.dist_loads:
-        label_text = f"{dl.label}={dl.q_user:g} kg/mm"
+        label_text = f"{dl.label}={ceil_text(dl.q_user)} kg/mm"
         anchor_y = dist_h if dl.w_up_internal < 0 else -dist_h
         entry = {"xy": (0.5 * (float(dl.x1_mm) + float(dl.x2_mm)), anchor_y), "text": label_text, "color": "red"}
         if dl.w_up_internal < 0:
@@ -456,7 +458,7 @@ def render_fbd(
         else:
             bottom_labels.append(entry)
     for pf in data.point_forces:
-        label_text = f"{pf.label}={pf.value_user:g} kg"
+        label_text = f"{pf.label}={ceil_text(pf.value_user)} kg"
         anchor_y = arrow_h if pf.Fy_internal < 0 else -arrow_h
         entry = {"xy": (float(pf.x_mm), anchor_y), "text": label_text, "color": "red"}
         if pf.Fy_internal < 0:
@@ -473,7 +475,7 @@ def render_fbd(
             x_ref_real=0.0,
             x_real=float(x),
             y_dim=float(y),
-            text=f"{_ceil_mm(dist)}",
+            text=ceil_text(dist, grouped=True),
             gap_obj_mm=float(gap_obj_mm),
             color="blue",
             renderer=renderer,
@@ -488,7 +490,7 @@ def render_fbd(
             x_ref_real=0.0,
             x_real=float(x),
             y_dim=float(y),
-            text=f"{_ceil_mm(dist)}",
+            text=ceil_text(dist, grouped=True),
             gap_obj_mm=float(gap_obj_mm),
             color="blue",
             renderer=renderer,
@@ -518,7 +520,7 @@ def render_fbd(
         annotate_smart(
             ax,
             (x, 0.0),
-            f"{label}={M_user:g} kg·mm",
+            f"{label}={ceil_text(M_user)} kg·mm",
             color="red",
             prefer=prefer,
         )

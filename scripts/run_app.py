@@ -20,7 +20,7 @@ def _excepthook(exctype, value, tb):
 
 sys.excepthook = _excepthook  # NUEVO
 
-from semi_beam.ui.main_window import main
+from semi_beam.entrypoint import main
 
 if __name__ == "__main__":
     main()

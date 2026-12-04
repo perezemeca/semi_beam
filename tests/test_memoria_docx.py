@@ -264,9 +264,7 @@ def test_docx_renders_simple_web_configuration(tmp_path):
                     "fs_text": "2.31",
                     "ok": True,
                     "web_configuration_label": "Simple",
-                    "double_web_enabled": False,
-                    "double_web_inner_face_offset_mm": None,
-                    "double_web_clear_gap_mm": None,
+                    "web_count": 1,
                     "t_web_mm": 6.35,
                     "t_web_in": "1/4",
                 }
@@ -276,8 +274,8 @@ def test_docx_renders_simple_web_configuration(tmp_path):
 
     text = _document_text(out)
 
-    assert "Configuración de alma" in text
-    assert "Simple" in text
+    assert "Alma" in text
+    assert "Alma\n1" in text
 
 
 def test_docx_renders_double_web_configuration(tmp_path):
@@ -293,9 +291,7 @@ def test_docx_renders_double_web_configuration(tmp_path):
                     "fs_text": "2.31",
                     "ok": True,
                     "web_configuration_label": "Doble",
-                    "double_web_enabled": True,
-                    "double_web_inner_face_offset_mm": 20.0,
-                    "double_web_clear_gap_mm": 40.0,
+                    "web_count": 2,
                     "t_web_mm": 6.35,
                     "t_web_in": "1/4",
                 }
@@ -305,12 +301,11 @@ def test_docx_renders_double_web_configuration(tmp_path):
 
     text = _document_text(out)
 
-    assert "Configuración de alma" in text
-    assert "Doble" in text
-    assert "Distancia centro" in text
-    assert "20" in text
-    assert "Luz libre" in text
-    assert "40" in text
+    assert "Alma" in text
+    assert "Separación entre caras interiores de almas laterales" in text
+    assert "90 mm" in text
+    assert "Distancia centro" not in text
+    assert "d alma" not in text
     assert "Espesor de cada alma" in text
 
 
@@ -327,7 +322,7 @@ def test_docx_renders_frame_reinforcement_configuration(tmp_path):
                     "fs_text": "2.31",
                     "ok": True,
                     "web_configuration_label": "Simple + refuerzo de bastidor",
-                    "double_web_enabled": False,
+                    "web_count": 1,
                     "frame_reinforcement_enabled": True,
                     "frame_reinforcement_offset_from_bastidor_mm": 40.0,
                     "frame_reinforcement_thickness_in": "1/4",
@@ -347,7 +342,7 @@ def test_docx_renders_frame_reinforcement_configuration(tmp_path):
     assert "Alma interior" not in text
 
 
-def test_docx_renders_double_web_error_without_zero_fs(tmp_path):
+def test_docx_renders_web_geometry_error_without_zero_fs(tmp_path):
     out = tmp_path / "memoria.docx"
     export_memoria_docx(
         out,
@@ -357,16 +352,14 @@ def test_docx_renders_double_web_error_without_zero_fs(tmp_path):
             "cards": [
                 {
                     "sec": "1",
-                    "fs_text": "ERR DOBLE ALMA",
+                    "fs_text": "ERR ALMA",
                     "ok": False,
                     "web_configuration_label": "Doble",
-                    "double_web_enabled": True,
-                    "double_web_inner_face_offset_mm": 60.0,
-                    "double_web_clear_gap_mm": 120.0,
-                    "double_web_error": "La doble alma excede el ancho de la planchuela.",
+                    "web_count": 2,
+                    "web_geometry_error": "Las almas laterales exceden el ancho de la planchuela.",
                     "t_web_mm": 6.35,
                     "t_web_in": "1/4",
-                    "table_values": {"FS": "ERR DOBLE ALMA"},
+                    "table_values": {"FS": "ERR ALMA"},
                 }
             ],
         },
@@ -375,7 +368,7 @@ def test_docx_renders_double_web_error_without_zero_fs(tmp_path):
     xml = _document_xml(out)
     text = _document_text(out)
 
-    assert "ERR DOBLE ALMA" in text
+    assert "ERR ALMA" in text
     assert "Sección no verificable" in text
     assert "FS = 0.0000" not in xml
     assert "FS = 0,0000" not in xml

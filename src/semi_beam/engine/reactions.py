@@ -173,13 +173,21 @@ def _integration_grid(
 
 
 def _flexibility_integral(actual: VMDiagram, unit: VMDiagram, grid: np.ndarray) -> float:
+    """Integrate M*m with constant EI factored out of compatibility.
+
+    The grid splits at every load/support breakpoint. M is at most quadratic
+    and the unit-force moment m is linear on each open interval, so two-point
+    Gauss integration is exact there. Interior samples avoid using a jump's
+    right-hand value as the left interval's endpoint.
+    """
     if grid.size < 2:
         return 0.0
-    m_actual = actual._eval_M_array(grid)
-    m_unit = unit._eval_M_array(grid)
-    y = m_actual * m_unit
     dx = np.diff(grid)
-    return float(np.sum(0.5 * (y[:-1] + y[1:]) * dx))
+    mid = grid[:-1] + 0.5 * dx
+    offset = dx / (2.0 * np.sqrt(3.0))
+    x = np.column_stack((mid - offset, mid + offset)).ravel()
+    products = (actual._eval_M_array(x) * unit._eval_M_array(x)).reshape(-1, 2)
+    return float(np.sum(0.5 * dx * np.sum(products, axis=1)))
 
 
 def solve_reactions_2support(

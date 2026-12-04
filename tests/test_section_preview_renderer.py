@@ -30,8 +30,7 @@ def _make_composite(panel: SectionCheckPanel) -> CompositeSection:
         360.0,
         0.25,
         station_mm=1000.0,
-        double_web_enabled=True,
-        double_web_inner_face_offset_mm=20.0,
+        web_count=2,
     )
     assert isinstance(section, CompositeSection)
     return section
@@ -69,24 +68,23 @@ def test_preview_error_state_does_not_leave_or_retain_stale_artists():
     _app()
     panel = SectionCheckPanel()
     panel.tbl.setCurrentCell(0, panel.COL_HWEB)
-    checkbox = panel._double_web_widgets[0]
+    checkbox = panel._web_count_widgets[0]
     checkbox.blockSignals(True)
-    checkbox.setChecked(True)
+    checkbox.setValue(2)
     checkbox.blockSignals(False)
     panel.tbl.blockSignals(True)
-    panel.tbl.item(0, panel.COL_DOUBLE_WEB_OFFSET).setText("1000")
     panel.tbl.blockSignals(False)
     panel._last_preview_signature = None
 
-    panel._repaint_preview(h_web_override_mm=220.0, t_web_in=0.25)
+    panel._repaint_preview(h_web_override_mm=220.0, t_web_in=1.0)
     assert _artist_counts(panel) == (0, 0, 1)
-    assert panel.ax.texts[0].get_text() == "ERR DOBLE ALMA"
+    assert panel.ax.texts[0].get_text() == "ERR ALMA"
 
     checkbox.blockSignals(True)
-    checkbox.setChecked(False)
+    checkbox.setValue(1)
     checkbox.blockSignals(False)
-    panel._repaint_preview(h_web_override_mm=220.0, t_web_in=0.25)
+    panel._repaint_preview(h_web_override_mm=220.0, t_web_in=1.0)
     assert _artist_counts(panel) == (5, 4, 2)
-    assert all(text.get_text() != "ERR DOBLE ALMA" for text in panel.ax.texts)
+    assert all(text.get_text() != "ERR ALMA" for text in panel.ax.texts)
     panel._timer.stop()
     panel.close()

@@ -192,7 +192,7 @@ def test_section_panel_governs_by_component_when_all_reinforcements_are_active()
     card = panel._collect_section_export_cards()[0]
     checks = card["component_checks"]
     governing = card["governing_component"]
-    fs_cell = float(panel.tbl.item(0, panel.COL_FS).text())
+    fs_cell = float(panel.tbl.item(0, panel.COL_FS).text().split()[0])
     wdisp_cell = float(panel.tbl.item(0, panel.COL_WCRIT).text())
     wnec_cell = float(panel.tbl.item(0, panel.COL_WREQ).text())
 
@@ -208,7 +208,10 @@ def test_section_panel_governs_by_component_when_all_reinforcements_are_active()
     assert abs(wdisp_cell - float(governing["wdisp_cm3"])) < 0.01
     assert abs(wnec_cell - float(governing["wreq_cm3"])) < 0.01
     assert abs(float(governing["wdisp_cm3"]) / float(governing["wreq_cm3"]) - expected_min_fs) < 1e-9
-    assert str(governing["component"]) in panel.tbl.item(0, panel.COL_WCRIT).toolTip()
+    # The numeric governing component remains in the report; the long cell
+    # diagnostic is intentionally no longer repeated on hover.
+    assert panel.tbl.item(0, panel.COL_WCRIT).toolTip() == ""
+    assert panel.tbl.item(0, panel.COL_WREQ).toolTip() == ""
     assert panel.tbl.horizontalHeaderItem(panel.COL_WCRIT).text() == "Wdisp [cm^3]"
     assert panel.tbl.horizontalHeaderItem(panel.COL_WREQ).text() == "Wnec [cm^3]"
 
@@ -230,8 +233,9 @@ def test_section_panel_shows_governing_bastidor_wdisp_and_wnec_pair():
     assert abs(float(governing["wreq_cm3"]) - 1926.8925066) < 1e-6
     assert abs(float(governing["wdisp_cm3"]) - 2357.8415624) < 1e-6
     assert abs(float(governing["fs"]) - 1.2236497648) < 1e-9
-    assert panel.tbl.item(0, panel.COL_WREQ).text() == "1926.89"
-    assert panel.tbl.item(0, panel.COL_WCRIT).text() == "2357.84"
+    from test_integer_presentation import displayed
+    assert displayed(panel.tbl, 0, panel.COL_WREQ) == "1926.89"
+    assert displayed(panel.tbl, 0, panel.COL_WCRIT) == "2357.84"
     assert abs(float(governing["wdisp_cm3"]) / float(governing["wreq_cm3"]) - float(governing["fs"])) < 1e-12
 
 
@@ -333,8 +337,7 @@ def test_study_file_roundtrip_restores_ui_state(tmp_path):
     semi.section_panel.chk_chapon.setChecked(True)
     semi.section_panel.n_chapon_length.setValue(2750.0)
     semi.section_panel.cmb_espesor_chapon.setCurrentIndex(semi.section_panel.cmb_espesor_chapon.findData(7.9375))
-    semi.section_panel._double_web_widgets[0].setChecked(True)
-    semi.section_panel.tbl.item(0, semi.section_panel.COL_DOUBLE_WEB_OFFSET).setText("20")
+    semi.section_panel._web_count_widgets[0].setValue(2)
     semi.section_panel.tbl.item(0, semi.section_panel.COL_X).setText("1000")
     semi.section_panel.tbl.item(0, semi.section_panel.COL_HWEB).setText("450")
 
@@ -373,8 +376,7 @@ def test_study_file_roundtrip_restores_ui_state(tmp_path):
     assert restored_semi.section_panel.chk_chapon.isChecked() is True
     assert restored_semi.section_panel.n_chapon_length.value() == 2750.0
     assert restored_semi.section_panel.cmb_espesor_chapon.currentData() == 7.9375
-    assert restored_semi.section_panel._row_double_web_enabled(0) is True
-    assert restored_semi.section_panel._row_double_web_offset_mm(0) == 20.0
+    assert restored_semi.section_panel._row_web_count(0) == 2
     assert restored_semi.section_panel.tbl.item(0, restored_semi.section_panel.COL_X).text() == "1000"
     assert restored_semi.section_panel.tbl.item(0, restored_semi.section_panel.COL_HWEB).text() == "450"
     assert restored_reactions.mode.currentIndex() == 1
@@ -635,7 +637,7 @@ def test_axis_lift_directional_load_uses_directional_position():
     _app()
     window = FBDApp()
     tab = _configure_solvable_new_study(window)
-    tab.cmb_config.setCurrentText("1 + 2 ejes — Rd 9200 (offset 3075) + Rt 15800")
+    tab.cmb_config.setCurrentText("1 + 2 ejes — Rd 9200 + Rt 15800")
     tab.Rd.setValue(9200.0)
     tab.dir_offset.setValue(3075.0)
     tab.chk_axis_lift.setChecked(True)
@@ -660,7 +662,7 @@ def test_axis_lift_treats_1_1_1_as_directional_lift():
     _app()
     window = FBDApp()
     tab = window.tab_semi
-    tab.cmb_config.setCurrentText("1 + 1 + 1 ejes — Rd 9200 (offset 2450) + Rt 18800")
+    tab.cmb_config.setCurrentText("1 + 1 + 1 ejes — Rd 9200 + Rt 18800")
     tab._apply_config_defaults()
 
     assert tab.chk_axis_lift.isEnabled() is True
@@ -925,7 +927,7 @@ def test_real_load_mode_uses_table_loads_without_equivalent_q():
     assert _point_by_label(cache.points, "P1").x_mm == 2500.0
     assert cache.moms[0].label == "M1"
     assert not tab.lbl_reaction_limits.isHidden()
-    assert "Uso de límites admisibles" in tab.lbl_reaction_limits.text()
+    assert "Admisibilidad de apoyos" in tab.lbl_reaction_limits.text()
     assert "Rp1:" in tab.lbl_reaction_limits.text()
     assert "Rt:" in tab.lbl_reaction_limits.text()
     assert "% del límite" in tab.lbl_reaction_limits.text()
@@ -951,7 +953,10 @@ def test_real_load_mode_does_not_call_equivalent_geometry_solver(monkeypatch):
     assert cache is not None
     assert "Busqueda x_t" in cache.note_text
     assert "q equivalente autom" in cache.note_text
-    assert "geometr" not in cache.note_text.lower()
+    # F16 now reports the *tare reference geometry*, unrelated to the solver.
+    # Keep the actual forbidden-call spy and check only the solver's summary.
+    solver_note = cache.note_text.split("Trazabilidad de pesos", 1)[0]
+    assert "geometr" not in solver_note.lower()
     window.close()
 
 
@@ -1136,7 +1141,7 @@ def test_real_load_reaction_fields_explain_limit_semantics_without_breaking_equi
     window.close()
 
 
-def test_equivalent_load_mode_keeps_reaction_limit_summary_hidden():
+def test_equivalent_load_mode_reports_prescriptions_without_certifying_capacity():
     _app()
     window = FBDApp()
     tab = _configure_solvable_new_study(window)
@@ -1148,8 +1153,10 @@ def test_equivalent_load_mode_keeps_reaction_limit_summary_hidden():
     assert cache is not None
     assert "q calculada" in cache.note_text
     assert "Uso de límites admisibles" not in cache.note_text
-    assert not tab.lbl_reaction_limits.isVisible()
-    assert tab.lbl_reaction_limits.text() == ""
+    # F07: the prescribed forces remain unchanged, but no independent maximum
+    # exists in this mode. A visible diagnosis replaces the former hidden panel.
+    assert "NO ACREDITADO" in tab.lbl_reaction_limits.text()
+    assert all(row.capacity == "undefined" for row in cache.admissibility.supports)
     window.close()
 
 
@@ -1169,17 +1176,17 @@ def test_real_load_reaction_limit_usage_formula_and_status_colors():
 
     assert abs(by_label["Rp1"].percent - 108.6) < 1e-9
     assert by_label["Rp1"].exceeded is True
-    assert by_label["Rp1"].status == "excedido"
+    assert by_label["Rp1"].status == "excede capacidad"
     assert abs(by_label["Rt"].percent - 39.4) < 1e-9
     assert by_label["Rt"].exceeded is False
-    assert by_label["Rt"].status == "admisible"
+    assert by_label["Rt"].status == "cumple los controles de apoyos"
 
     tab.set_reaction_limit_summary(usages)
     summary = tab.lbl_reaction_limits.text()
     assert "#B00020" in summary
     assert "#0A7F2E" in summary
-    assert "108.6 % del límite" in summary
-    assert "39.4 % del límite" in summary
+    assert "109 % del límite" in summary
+    assert "40 % del límite" in summary
     window.close()
 
 
@@ -1197,13 +1204,17 @@ def test_bitren_real_load_mode_keeps_rp2():
     assert "q equivalente automática = no aplicada" in cache.note_text
     assert not any(load.label == "q" for load in cache.dists)
     assert tab.get_diag() is not None
-    assert "Uso de límites admisibles" in cache.note_text
+    assert "Admisibilidad de apoyos" in cache.note_text
     assert "Rp1:" in cache.note_text
-    assert "límite 14500 kg" in cache.note_text
+    assert "máximo=14500 kgf" in cache.note_text
     assert "Rt:" in cache.note_text
-    assert "límite 22200 kg" in cache.note_text
+    assert "máximo=22200 kgf" in cache.note_text
     assert "Rp2:" in cache.note_text
-    assert "límite 13200 kg" in cache.note_text
+    # F07: retain the transferred load, but never certify it as a support
+    # against its own value (the old summary incorrectly did that).
+    assert "límite 13200 kg" not in cache.note_text
+    assert {row.label for row in cache.admissibility.supports} == {"Rp1", "Rt"}
+    assert "no es apoyo ni capacidad independiente" in tab.Rp2.toolTip()
     assert not tab.lbl_reaction_limits.isHidden()
     window.close()
 
@@ -1212,7 +1223,7 @@ def test_directional_offset_is_entered_from_second_axis_and_validated():
     _app()
     window = FBDApp()
     tab = _configure_solvable_new_study(window)
-    tab.cmb_config.setCurrentText("1 + 2 ejes — Rd 9200 (offset 3075) + Rt 15800")
+    tab.cmb_config.setCurrentText("1 + 2 ejes — Rd 9200 + Rt 15800")
     tab._apply_config_defaults()
 
     assert tab.dir_offset.minimum() == DIRECTIONAL_OFFSET_MIN_MM
@@ -1237,7 +1248,7 @@ def test_semi_1_1_1_solves_with_directional_lift_and_fixed_tandem():
     _app()
     window = FBDApp()
     tab = _configure_solvable_new_study(window)
-    tab.cmb_config.setCurrentText("1 + 1 + 1 ejes — Rd 9200 (offset 2450) + Rt 18800")
+    tab.cmb_config.setCurrentText("1 + 1 + 1 ejes — Rd 9200 + Rt 18800")
     tab._apply_config_defaults()
 
     window._solve_for_tab(tab)
@@ -1384,7 +1395,7 @@ def test_about_action_is_single_button_at_top_bar_right(monkeypatch):
     assert window.btn_about.geometry().right() > window.btn_export_memoria_docx.geometry().right()
 
     tab_texts = [window.tabs.tabText(index) for index in range(window.tabs.count())]
-    assert tab_texts == ["Acoplado", "Semirremolque", "Bitren", "Cálculo y verificación"]
+    assert tab_texts == ["Acoplado", "Semirremolque", "Bitren", "Cálculo y verificación", "Laboratorio de cargas"]
     assert not any(
         button.text() == "Ayuda"
         for button in window.findChildren(QPushButton)
@@ -1432,7 +1443,9 @@ def test_new_study_solve_refreshes_section_check_results_without_import_state():
     assert panel.tbl.item(0, panel.COL_M).text()
     assert fs_text
     assert "ERR" not in fs_text
-    assert float(fs_text) > 0.0
+    assert "indicativo" not in fs_text
+    assert panel._row_flex_ok[0] is True
+    assert float(fs_text.split()[0]) > 0.0
     window.close()
 
 
@@ -1441,8 +1454,7 @@ def test_new_study_solve_refreshes_double_web_section_results_without_import_sta
     window = FBDApp()
     tab = _configure_solvable_new_study(window)
     panel = tab.section_panel
-    panel._double_web_widgets[0].setChecked(True)
-    panel.tbl.item(0, panel.COL_DOUBLE_WEB_OFFSET).setText("20")
+    panel._web_count_widgets[0].setValue(2)
     panel.tbl.item(0, panel.COL_X).setText("1000")
     panel.tbl.item(0, panel.COL_HWEB).setText("450")
 
@@ -1452,7 +1464,9 @@ def test_new_study_solve_refreshes_double_web_section_results_without_import_sta
     assert panel.tbl.item(0, panel.COL_M).text()
     assert fs_text
     assert "ERR" not in fs_text
-    assert float(fs_text) > 0.0
+    assert "indicativo" not in fs_text
+    assert panel._row_flex_ok[0] is True
+    assert float(fs_text.split()[0]) > 0.0
     window.close()
 
 

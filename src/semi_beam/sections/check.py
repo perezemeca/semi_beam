@@ -6,6 +6,9 @@ from typing import List, Tuple
 
 from semi_beam.sections.i_section import ISection
 
+# Compatibility API, not the UI's component/material/longitudinal verifier.
+API_CONTRACT = "ISection; x input mm, M input kgf.cm; output cm/cm3/cm4; ceil rounding; n_beams total"
+
 
 def _ceil_dec(v: float, dec: int = 2) -> float:
     """Redondeo hacia arriba con 'dec' decimales."""

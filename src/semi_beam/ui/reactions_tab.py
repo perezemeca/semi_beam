@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from semi_beam.ui.number_presentation import ceil_text, integer_axes, reaction_notes_ui
+
+from dataclasses import dataclass, replace
+import numpy as np
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, Signal
@@ -31,10 +34,14 @@ from PySide6.QtWidgets import (
 from semi_beam.domain.beam import Beam
 from semi_beam.domain.labels import to_internal_Fy, to_internal_w_up
 from semi_beam.domain.loads import DistUniform, PointForce, PointMoment
-from semi_beam.engine.constraints import check_no_overlap, dist_interval
+from semi_beam.engine.constraints import input_dist_interval
 from semi_beam.engine.diagrams import build_V_M
 from semi_beam.engine.optimizer_loads import OptimizerConfig, OptimizerSolution, search_configuration
 from semi_beam.engine.reactions import ReactionLoad, ReactionsResult, solve_reactions_2support, solve_reactions_3support
+from semi_beam.engine.reaction_admissibility import ReactionAdmissibility, evaluate_reactions, evaluate_variable_reactions, summary_lines as support_summary_lines
+from semi_beam.engine.variable_ei import EITolerances, VariableEIResult, solve_three_support_variable_ei
+from semi_beam.sections.longitudinal_profile import LongitudinalSectionProfile
+from semi_beam.services.study_storage import HISTORICAL_REACTION_MODEL, VARIABLE_EI_REACTION_MODEL
 from semi_beam.ui.section_check_panel import SectionCheckPanel
 from semi_beam.ui.numeric_delegate import (
     NullableFloatDelegate,
@@ -46,7 +53,8 @@ from semi_beam.ui.numeric_delegate import (
     TABLE_READONLY_BG,
     TABLE_TEXT_COLOR,
 )
-from semi_beam.ui.number_parsing import try_parse_user_float
+from semi_beam.ui.number_parsing import try_parse_user_float, numeric_text, NUMBER_INPUT_HELP
+from semi_beam.ui.numeric_delegate import table_color, status_text_color, COLLAPSIBLE_STYLE, read_numeric_cell
 
 
 class CollapsibleBox(QWidget):
@@ -59,21 +67,7 @@ class CollapsibleBox(QWidget):
         self._btn.setChecked(False)
         self._btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self._btn.setArrowType(Qt.RightArrow)
-        self._btn.setStyleSheet(
-            """
-            QToolButton {
-                border: none;
-                background: transparent;
-                padding: 4px 6px;
-                text-align: left;
-                font-weight: 600;
-            }
-            QToolButton:checked { background: transparent; color: black; }
-            QToolButton:hover { background: rgba(0,0,0,0.04); }
-            QToolButton:pressed { background: rgba(0,0,0,0.06); }
-            QToolButton:focus { outline: none; }
-            """
-        )
+        self._btn.setStyleSheet(COLLAPSIBLE_STYLE)
 
         self._content = QWidget()
         self._content_layout = QVBoxLayout(self._content)
@@ -122,13 +116,8 @@ def _try_float(text: str) -> Optional[float]:
     return try_parse_user_float(text)
 
 
-def _fmt_plain(v: Optional[float], decimals: int = 2) -> str:
-    if v is None:
-        return "-"
-    s = f"{float(v):.{decimals}f}"
-    if "." in s:
-        s = s.rstrip("0").rstrip(".")
-    return s
+def _fmt_plain(v, decimals=2):
+    return ceil_text(v)
 
 
 def _compute_x_view(beam_L: float, points: List[PointForce], dists: List[DistUniform], moms: List[PointMoment]) -> Tuple[float, float]:
@@ -149,6 +138,9 @@ def _compute_x_view(beam_L: float, points: List[PointForce], dists: List[DistUni
     return x_min - margin, x_max + margin
 
 
+VARIABLE_EI_MODEL_LABEL = "Tres apoyos rígidos — EI variable"
+
+
 @dataclass(frozen=True)
 class ReactionsPlotState:
     beam: Beam
@@ -157,6 +149,10 @@ class ReactionsPlotState:
     moments: List[PointMoment]
     note_text: str
     show_vm: bool
+    active_supports: Tuple[Tuple[str, float], ...] = ()
+    deflection_supports: Optional[Tuple[float, float]] = None
+    variable_result: Optional[VariableEIResult] = None
+    section_profile: Optional[LongitudinalSectionProfile] = None
 
 
 class _SearchWorker(QThread):
@@ -189,6 +185,7 @@ class _SearchWorker(QThread):
 
 class SemiTrailerReactionsTab(QWidget):
     plot_data_changed = Signal()
+    solution_invalidated = Signal()
 
     COL_TYPE = 0
     COL_MAG = 1
@@ -201,9 +198,12 @@ class SemiTrailerReactionsTab(QWidget):
         super().__init__(parent)
         self._plot_state: Optional[ReactionsPlotState] = None
         self._last_result: Optional[ReactionsResult] = None
+        self._admissibility: Optional[ReactionAdmissibility] = None
         self._last_diag = None
+        self._solving = False
         self.memoria_header: Dict[str, Any] = {}
         self._search_worker: Optional[_SearchWorker] = None
+        self._search_inputs_changed = False
         self._all_boxes: List[CollapsibleBox] = []
 
         outer = QVBoxLayout(self)
@@ -227,6 +227,10 @@ class SemiTrailerReactionsTab(QWidget):
 
         self.mode = QComboBox()
         self.mode.addItems(["2 apoyos", "3 apoyos"])
+        self.reaction_model = QComboBox()
+        self.reaction_model.addItem("Modelo histórico", HISTORICAL_REACTION_MODEL)
+        self.reaction_model.addItem(VARIABLE_EI_MODEL_LABEL, VARIABLE_EI_REACTION_MODEL)
+        self.reaction_model.setToolTip("Modelo ideal bilateral, sin asientos. No valida suspensión ni contacto.")
         self.L = self._make_spin(minv=1.0, maxv=1e7, decimals=1, step=100.0, value=13600.0)
         self.x_a = self._make_spin(minv=0.0, maxv=1e7, decimals=1, step=50.0, value=1500.0)
         self.x_b = self._make_spin(minv=0.0, maxv=1e7, decimals=1, step=50.0, value=10500.0)
@@ -237,7 +241,7 @@ class SemiTrailerReactionsTab(QWidget):
         self.offset = self._make_spin(minv=3075.0, maxv=4000.0, decimals=0, step=25.0, value=3075.0)
         self.offset_slider = QSlider(Qt.Horizontal)
         self.offset_slider.setRange(3075, 4000)
-        self.offset_slider.setSingleStep(25)
+        self.offset_slider.setSingleStep(1)
         self.offset_slider.setPageStep(25)
         self.offset_slider.setValue(3075)
         self.lbl_x_d = QLabel("-")
@@ -272,6 +276,8 @@ class SemiTrailerReactionsTab(QWidget):
         geo_form.addWidget(self.L, 0, 1)
         geo_form.addWidget(QLabel("Configuración:"), 0, 2)
         geo_form.addWidget(self.mode, 0, 3)
+        geo_form.addWidget(QLabel("Modelo de cálculo:"), 8, 0)
+        geo_form.addWidget(self.reaction_model, 8, 1, 1, 3)
         geo_form.addWidget(self._lbl_x_a, 1, 0)
         geo_form.addWidget(self.x_a, 1, 1)
         geo_form.addWidget(self._lbl_x_b, 1, 2)
@@ -380,14 +386,11 @@ class SemiTrailerReactionsTab(QWidget):
         self.section_panel = SectionCheckPanel()
         section_lay.addWidget(self.section_panel)
 
-        notes_box = CollapsibleBox("Notas")
-        self._all_boxes.append(notes_box)
-        notes_lay = notes_box.content_layout()
-        self.note_label = QLabel("(sin notas)")
+        # Preserve diagnostic/export consumers without displaying a Notes block.
+        self.note_label = QLabel("(sin notas)", self)
+        self.note_label.hide()
         self.note_label.setWordWrap(True)
         self.note_label.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
-        notes_lay.addWidget(self.note_label)
-        root.addWidget(notes_box)
         root.addStretch(1)
 
         self._timer = QTimer(self)
@@ -395,6 +398,8 @@ class SemiTrailerReactionsTab(QWidget):
         self._timer.timeout.connect(self.recompute_now)
 
         self.mode.currentIndexChanged.connect(self._on_mode_changed)
+        self.reaction_model.currentIndexChanged.connect(self._on_reaction_model_changed)
+        self.section_panel.inertia_inputs_changed.connect(self._variable_inputs_changed)
         self.offset.valueChanged.connect(self._sync_offset_slider)
         self.offset_slider.valueChanged.connect(self._sync_offset_spin)
         self.chk_show_vm.toggled.connect(lambda *_: self.plot_data_changed.emit())
@@ -404,13 +409,21 @@ class SemiTrailerReactionsTab(QWidget):
         ):
             sp.editingFinished.connect(self._schedule_recompute)
             sp.valueChanged.connect(lambda *_: self._update_geometry_labels())
+            sp.valueChanged.connect(self._schedule_recompute)
 
         self.btn_add.clicked.connect(self._add_load_row)
         self.btn_del.clicked.connect(self._remove_selected_rows)
         self.tbl.cellChanged.connect(lambda *_: self._schedule_recompute())
+        for column in (self.COL_MAG, self.COL_POS, self.COL_LEN):
+            self.tbl.itemDelegateForColumn(column).inputEdited.connect(self._schedule_recompute)
         self.btn_search.clicked.connect(lambda: self._start_search(maximize_margin=False))
         self.btn_search_best.clicked.connect(lambda: self._start_search(maximize_margin=True))
         self.btn_cancel_search.clicked.connect(self._cancel_search)
+
+        for sp in (self.L, self.x_a, self.x_b, self.x_k, self.x_t, self.offset,
+                   self.x_t_min, self.x_t_max, self.limit_ra, self.limit_rb,
+                   self.limit_rk, self.limit_rd, self.limit_rt):
+            sp.inputEdited.connect(self._schedule_recompute)
 
         self._add_load_row(load_type="Puntual")
         self._add_load_row(load_type="Distribuida")
@@ -433,6 +446,51 @@ class SemiTrailerReactionsTab(QWidget):
     def current_plot_state(self) -> Optional[ReactionsPlotState]:
         return self._plot_state
 
+    def variable_ei_active(self) -> bool:
+        return self.mode.currentIndex() == 1 and self.reaction_model.currentData() == VARIABLE_EI_REACTION_MODEL
+
+    def _variable_inputs_changed(self, *_):
+        if self.variable_ei_active():
+            self._schedule_recompute()
+
+    def _update_search_availability(self):
+        active = self.variable_ei_active()
+        busy = self._search_worker is not None and self._search_worker.isRunning()
+        for button in (self.btn_search, self.btn_search_best):
+            button.setEnabled(not active and not busy)
+            button.setToolTip("EI variable solo admite cálculo directo con posiciones fijas." if active else "")
+        self.reaction_model.setEnabled(self.mode.currentIndex() == 1 and not busy)
+        self.reaction_model.setToolTip(
+            "Disponible solo con tres apoyos. En dos apoyos se usa el modelo histórico."
+            if self.mode.currentIndex() == 0 else
+            "Modelo ideal bilateral, sin asientos. No valida suspensión ni contacto.")
+        for widget in (self.x_t_min, self.x_t_max):
+            widget.setEnabled(not active)
+        if active:
+            self.lbl_progress.setText("Búsquedas deshabilitadas: este modelo usa posiciones fijas.")
+        elif not busy and self.lbl_progress.text().startswith("Búsquedas deshabilitadas:"):
+            self.lbl_progress.setText("")
+
+    def _on_reaction_model_changed(self, *_):
+        if self.variable_ei_active():
+            self._cancel_search()
+        self._update_search_availability()
+        self._schedule_recompute()
+
+    def _invalidate_solution(self, message="Entradas modificadas: resultados no vigentes.", *, pending=False):
+        self._plot_state = None
+        self._last_result = None
+        self._admissibility = None
+        self.set_diag(None)
+        if pending:
+            self.section_panel.set_longitudinal_pending()
+        for label in (self.lbl_r1, self.lbl_r2, self.lbl_r3):
+            label.setText("Reacción: —")
+        self.lbl_residuals.setText("Residuales: —")
+        self.clear_deflection_summary("Deformación elástica: no disponible.")
+        self.note_label.setText(message)
+        self.solution_invalidated.emit()
+
     def deflection_enabled(self) -> bool:
         self.chk_show_deflection.setChecked(True)
         return True
@@ -440,10 +498,11 @@ class SemiTrailerReactionsTab(QWidget):
     def deflection_params(self) -> Optional[float]:
         return 2.1e4
 
-    def deflection_supports(self) -> Tuple[float, float]:
-        if self.mode.currentIndex() == 0:
-            return float(self.x_a.value()), float(self.x_b.value())
-        return float(self.x_k.value()), float(self.x_t.value())
+    def deflection_supports(self) -> Optional[Tuple[float, float]]:
+        # Keep the boundary references paired with the solved diagram while a
+        # deferred recompute is pending; live widgets may already differ.
+        state = self.current_plot_state()
+        return None if state is None else state.deflection_supports
 
     def set_deflection_summary(self, text: str, *, ok: Optional[bool] = None):
         color = "#1F1F1F"
@@ -451,7 +510,7 @@ class SemiTrailerReactionsTab(QWidget):
             color = "#0A7F2E"
         elif ok is False:
             color = "#B00020"
-        self.lbl_deflection.setStyleSheet(f"color: {color};")
+        self.lbl_deflection.setStyleSheet(f"color: {status_text_color(color)};")
         self.lbl_deflection.setText(text)
 
     def clear_deflection_summary(self, text: str = "Convexidad L/2: +30 mm\nvmin total: -\nUtilizado: - / 60 mm\nEstado: -"):
@@ -473,9 +532,12 @@ class SemiTrailerReactionsTab(QWidget):
             self.section_panel.set_deflection_context(None)
             self.section_panel.clear_results_only(clear_moments_if_no_provider=True)
             self.clear_deflection_summary()
+            if self.variable_ei_active():
+                self.clear_deflection_summary("Deformación elástica: no disponible.")
         else:
             self.section_panel.set_moment_provider(lambda x_mm: float(diag.eval_M(float(x_mm))) / 10.0)
             self.section_panel.set_shear_provider(lambda x_mm: float(diag.eval_V(float(x_mm))))
+            self.section_panel.set_longitudinal_context(diag, domain_mm=(0.0, float(self.L.value())))
             self.section_panel.clear_results_only()
             self.section_panel.refresh_results_from_context()
 
@@ -495,6 +557,7 @@ class SemiTrailerReactionsTab(QWidget):
             )
         return {
             "mode_index": int(self.mode.currentIndex()),
+            "reaction_model": self.reaction_model.currentData(),
             "L": float(self.L.value()),
             "x_a": float(self.x_a.value()),
             "x_b": float(self.x_b.value()),
@@ -516,19 +579,28 @@ class SemiTrailerReactionsTab(QWidget):
 
     def import_state(self, state: Optional[Dict[str, Any]]) -> None:
         if not isinstance(state, dict):
+            self.reaction_model.setCurrentIndex(0)
             return
+        model = state.get("reaction_model", HISTORICAL_REACTION_MODEL)
+        index = self.reaction_model.findData(model)
+        if index < 0:
+            raise ValueError(f"Modelo de reacciones no soportado: {model}.")
 
         def _set_spin(sp: QDoubleSpinBox, key: str) -> None:
             value = state.get(key)
             if value is None:
                 return
-            parsed = try_parse_user_float(str(value), allow_negative=float(sp.minimum()) < 0.0)
-            if parsed is not None:
+            parsed = try_parse_user_float(numeric_text(value), allow_negative=float(sp.minimum()) < 0.0)
+            if parsed is not None and sp.minimum() <= parsed <= sp.maximum():
                 sp.setValue(float(parsed))
+            else:
+                sp.lineEdit().setText(numeric_text(value))
 
         self.blockSignals(True)
         self.tbl.blockSignals(True)
         try:
+            with QSignalBlocker(self.reaction_model):
+                self.reaction_model.setCurrentIndex(index)
             mode_index = state.get("mode_index")
             if mode_index is not None:
                 try:
@@ -564,15 +636,16 @@ class SemiTrailerReactionsTab(QWidget):
                         continue
                     self._add_load_row(load_type=str(load.get("type", "Puntual")))
                     row = self.tbl.rowCount() - 1
-                    _set_item(self.tbl, row, self.COL_MAG, str(load.get("magnitude", "")))
-                    _set_item(self.tbl, row, self.COL_POS, str(load.get("position", "")))
-                    _set_item(self.tbl, row, self.COL_LEN, str(load.get("length", "")))
+                    _set_item(self.tbl, row, self.COL_MAG, numeric_text(load.get("magnitude", "")))
+                    _set_item(self.tbl, row, self.COL_POS, numeric_text(load.get("position", "")))
+                    _set_item(self.tbl, row, self.COL_LEN, numeric_text(load.get("length", "")))
                     self._refresh_row_mode(row)
         finally:
             self.tbl.blockSignals(False)
             self.blockSignals(False)
 
         self.section_panel.import_state(state.get("section_panel"))
+        self._update_search_availability()
         self._update_geometry_labels()
         self.recompute_now()
 
@@ -616,6 +689,9 @@ class SemiTrailerReactionsTab(QWidget):
         )
         if is_three:
             self._apply_default_xt_range()
+        if self.variable_ei_active():
+            self._cancel_search()
+        self._update_search_availability()
         self._update_geometry_labels()
         self._schedule_recompute()
 
@@ -647,6 +723,12 @@ class SemiTrailerReactionsTab(QWidget):
             )
 
     def _schedule_recompute(self):
+        if self._solving:
+            return
+        # A queued redraw must not publish a diagram from before this edit.
+        if self._search_worker is not None:
+            self._search_inputs_changed = True
+        self._invalidate_solution(pending=True)
         self._timer.start(180)
 
     def _type_combo(self, row: int) -> QComboBox:
@@ -680,9 +762,9 @@ class SemiTrailerReactionsTab(QWidget):
             blocker.unblock()
 
     def _apply_row_visual_state(self, row: int, *, has_error: bool):
-        fg = QBrush(QColor(TABLE_TEXT_COLOR))
-        editable_bg = QBrush(QColor(TABLE_ERROR_BG if has_error else TABLE_INPUT_BG))
-        readonly_bg = QBrush(QColor(TABLE_ERROR_BG if has_error else TABLE_READONLY_BG))
+        fg = QBrush(QColor(table_color(TABLE_TEXT_COLOR)))
+        editable_bg = QBrush(QColor(table_color(TABLE_ERROR_BG if has_error else TABLE_INPUT_BG)))
+        readonly_bg = QBrush(QColor(table_color(TABLE_ERROR_BG if has_error else TABLE_READONLY_BG)))
         blocker = QSignalBlocker(self.tbl)
         try:
             for col in range(1, self.tbl.columnCount()):
@@ -747,7 +829,6 @@ class SemiTrailerReactionsTab(QWidget):
         loads: List[ReactionLoad] = []
         errors: List[str] = []
         dist_rows: List[int] = []
-        dist_intervals: List[Tuple[float, float]] = []
         p_count = 0
         d_count = 0
         m_count = 0
@@ -755,13 +836,13 @@ class SemiTrailerReactionsTab(QWidget):
         for row in range(self.tbl.rowCount()):
             self._row_error(row, False)
             load_type = self._type_combo(row).currentText()
-            mag = _try_float(_get_text(self.tbl, row, self.COL_MAG))
-            pos = _try_float(_get_text(self.tbl, row, self.COL_POS))
-            length = _try_float(_get_text(self.tbl, row, self.COL_LEN))
+            mag = read_numeric_cell(self.tbl, row, self.COL_MAG)
+            pos = read_numeric_cell(self.tbl, row, self.COL_POS)
+            length = read_numeric_cell(self.tbl, row, self.COL_LEN)
             row_has_error = False
 
             if mag is None or pos is None:
-                errors.append(f"Fila {row + 1}: complete magnitud y posición.")
+                errors.append(f"Fila {row + 1}: complete o corrija magnitud y posición. {NUMBER_INPUT_HELP}")
                 row_has_error = True
             elif float(pos) < 0.0:
                 errors.append(f"Fila {row + 1}: la posición no puede ser negativa.")
@@ -778,14 +859,14 @@ class SemiTrailerReactionsTab(QWidget):
                     row_has_error = True
                 else:
                     try:
-                        x1, x2 = dist_interval(float(pos), float(length))
+                        x1, _ = input_dist_interval(float(pos), float(length))
                     except Exception as exc:
                         errors.append(f"Fila {row + 1}: {exc}")
                         row_has_error = True
                     else:
                         d_count += 1
                         dist_rows.append(row)
-                        dist_intervals.append((x1, x2))
+                        # Preserve independent contributions, even on identical spans.
                         loads.append(
                             DistUniform(
                                 label=f"q{d_count}",
@@ -797,15 +878,6 @@ class SemiTrailerReactionsTab(QWidget):
 
             if row_has_error:
                 self._row_error(row, True)
-
-        ok, pairs = check_no_overlap(dist_intervals)
-        if not ok:
-            for idx_i, idx_j in pairs:
-                if idx_i < len(dist_rows):
-                    self._row_error(dist_rows[idx_i], True)
-                if idx_j < len(dist_rows):
-                    self._row_error(dist_rows[idx_j], True)
-            errors.append("Las cargas distribuidas no pueden solaparse entre sí.")
 
         return loads, errors, dist_rows
 
@@ -822,7 +894,19 @@ class SemiTrailerReactionsTab(QWidget):
         }
 
     def _validate_geometry(self) -> List[str]:
-        errors: List[str] = []
+        errors: List[str] = self.section_panel.numeric_input_errors()
+        names = ["L"] + (["x_a", "x_b", "limit_ra", "limit_rb"] if self.mode.currentIndex() == 0
+                         else ["x_k", "x_t", "offset", "x_t_min", "x_t_max", "limit_rk", "limit_rd", "limit_rt"])
+        if self.variable_ei_active():
+            names = [name for name in names if name not in ("x_t_min", "x_t_max")]
+        for name in names:
+            spin = getattr(self, name)
+            if spin.input_value() is None:
+                errors.append(f"Complete o corrija {name}. Rango entre {ceil_text(spin.minimum())} y {ceil_text(spin.maximum())}. {NUMBER_INPUT_HELP}")
+            else:
+                spin.interpretText()
+        if errors:
+            return errors
         L = float(self.L.value())
         if L <= 0.0:
             errors.append("L debe ser mayor a 0.")
@@ -844,9 +928,9 @@ class SemiTrailerReactionsTab(QWidget):
                 errors.append("En 3 apoyos se requiere x_k >= 0, x_d >= 0 y x_t >= 0.")
             elif not (xk < xd < xt):
                 errors.append("En 3 apoyos se requiere x_k < x_d < x_t.")
-            if xt_min > xt_max:
+            if not self.variable_ei_active() and xt_min > xt_max:
                 errors.append("Debe cumplirse x_t_min <= x_t_max.")
-            if not (xt_min <= xt <= xt_max):
+            if not self.variable_ei_active() and not (xt_min <= xt <= xt_max):
                 errors.append("x_t actual debe quedar dentro de [x_t_min, x_t_max].")
         return errors
 
@@ -932,7 +1016,7 @@ class SemiTrailerReactionsTab(QWidget):
 
     def _build_note_text(self, state: ReactionsPlotState, result: ReactionsResult) -> str:
         xlim = _compute_x_view(state.beam.L_mm, state.point_forces, state.dist_loads, state.moments)
-        diag = build_V_M(
+        diag = state.variable_result.diagram if state.variable_result is not None else build_V_M(
             beam_L_mm=state.beam.L_mm,
             point_forces=state.point_forces,
             dist_loads=state.dist_loads,
@@ -988,13 +1072,23 @@ class SemiTrailerReactionsTab(QWidget):
 
         if result.notes:
             note_lines.append("Notas:")
-            for n in result.notes:
+            for n in reaction_notes_ui(result.notes, result.reacciones):
                 note_lines.append(f"- {n}")
 
         return "\n".join(note_lines)
 
     def recompute_now(self):
-        if self.tbl.state() == QAbstractItemView.State.EditingState:
+        self._timer.stop()
+        self._solving = True
+        try:
+            self._recompute_now()
+        finally:
+            self._solving = False
+
+    def _recompute_now(self):
+        self._admissibility = None
+        if any(table.state() == QAbstractItemView.State.EditingState
+               for table in (self.tbl, self.section_panel.tbl)):
             self._timer.start(180)
             return
         geometry_errors = self._validate_geometry()
@@ -1013,7 +1107,22 @@ class SemiTrailerReactionsTab(QWidget):
             return
 
         try:
-            if self.mode.currentIndex() == 0:
+            if self.variable_ei_active():
+                snapshot = self.section_panel.section_profile_snapshot()
+                L = float(self.L.value())
+                if snapshot.stations and (snapshot.stations[0].x_mm > 0 or snapshot.stations[-1].x_mm < L):
+                    raise ValueError(f"Perfil: cobertura [{ceil_text(snapshot.stations[0].x_mm)}, {ceil_text(snapshot.stations[-1].x_mm)}] mm; se requiere [0, {ceil_text(L)}] mm, incluidos voladizos. Complete estaciones; no se extrapola.")
+                rigidity = snapshot.prepare_ei(E_kgf_mm2=self.deflection_params(), domain_mm=(0, L))
+                variable = solve_three_support_variable_ei(
+                    L, float(self.x_k.value()), float(self.x_t.value()) - float(self.offset.value()),
+                    float(self.x_t.value()), loads, rigidity=rigidity, tolerances=EITolerances(),
+                    x_mm=np.linspace(0, L, 600))
+                if not variable.converged:
+                    raise ValueError(variable.message + " No se generan resultados ni se sustituye el modelo.")
+                result = variable.reactions
+                state = replace(self._build_plot_state_3support(loads, result),
+                                variable_result=variable, section_profile=snapshot)
+            elif self.mode.currentIndex() == 0:
                 result = solve_reactions_2support(
                     float(self.L.value()),
                     (float(self.x_a.value()), float(self.x_b.value())),
@@ -1030,6 +1139,11 @@ class SemiTrailerReactionsTab(QWidget):
                 )
                 state = self._build_plot_state_3support(loads, result)
         except Exception as exc:
+            if self.variable_ei_active():
+                cause = exc.__cause__ or exc
+                self._invalidate_solution(f"Error de modelo/perfil: {exc}. {cause if cause is not exc else ''}")
+                self.plot_data_changed.emit()
+                return
             self._plot_state = None
             self._last_result = None
             self.set_diag(None)
@@ -1039,8 +1153,22 @@ class SemiTrailerReactionsTab(QWidget):
 
         self._plot_state = state
         self._last_result = result
+        self._admissibility = (evaluate_variable_reactions(state.variable_result, self._current_limits())
+                               if state.variable_result is not None else evaluate_reactions(result.reacciones, self._current_limits()))
+        # Publish verification with this solution, independently of drawing.
+        self.set_diag(state.variable_result.diagram if state.variable_result is not None else build_V_M(
+            beam_L_mm=state.beam.L_mm, point_forces=state.point_forces,
+            dist_loads=state.dist_loads, moments=state.moments))
         self._update_result_labels(result)
         self.note_label.setText(self._build_note_text(state, result))
+        self.note_label.setText(self.note_label.text() + "\n" + "\n".join(support_summary_lines(self._admissibility, fmt=ceil_text)))
+        if state.variable_result is not None:
+            self.note_label.setText(self.note_label.text() + "\n" + VARIABLE_EI_MODEL_LABEL
+                + "\nEuler-Bernoulli lineal; apoyos bilaterales rígidos; sin asientos ni deformaciones iniciales impuestas."
+                + f"\nConvergencia: sí; residuo de compatibilidad = {ceil_text(state.variable_result.compatibility_residual_mm)} mm."
+                + "\nNo se comprueba suspensión ni contacto. Una reacción negativa requiere un vínculo capaz de resistir ese sentido.")
+            if any(value < 0 for value in result.reacciones.values()):
+                self.note_label.setText(self.note_label.text() + "\nEste resultado contiene reacciones negativas (modelo bilateral).")
         self.lbl_residuals.setText(
             f"Residuales: ΣFy={_fmt_plain(result.Fy_total_residual, 6)} | ΣM0={_fmt_plain(result.M0_residual, 6)}"
         )
@@ -1062,6 +1190,8 @@ class SemiTrailerReactionsTab(QWidget):
             moments=list(moms),
             note_text=self.note_label.text(),
             show_vm=bool(self.chk_show_vm.isChecked()),
+            active_supports=(("RA", float(self.x_a.value())), ("RB", float(self.x_b.value()))),
+            deflection_supports=(float(self.x_a.value()), float(self.x_b.value())),
         )
 
     def _build_plot_state_3support(self, loads: Sequence[ReactionLoad], result: ReactionsResult) -> ReactionsPlotState:
@@ -1084,17 +1214,16 @@ class SemiTrailerReactionsTab(QWidget):
             moments=list(moms),
             note_text=self.note_label.text(),
             show_vm=bool(self.chk_show_vm.isChecked()),
+            active_supports=(("Rk", xk), ("Rd", xd), ("Rt", xt)),
+            # The third constraint belongs to the model, but is not forced here.
+            deflection_supports=(xk, xt),
         )
 
     def _set_result_style(self, lbl: QLabel, name: str, value: float, limit: float):
-        pct = (float(value) / float(limit) * 100.0) if limit > 0.0 else 0.0
-        exceeded = limit > 0.0 and value > limit + 1e-9
-        pct_color = "#B00020" if exceeded else "#0A7F2E"
-        lbl.setText(
-            f"{name}: {_fmt_plain(value, 2)} kg | "
-            f"<span style=\"color:{pct_color};\">{_fmt_plain(pct, 1)}% del límite</span>"
-        )
-        lbl.setStyleSheet("font-size: 16px; font-weight: 600; color: #1F1F1F;")
+        row = next(row for row in self._admissibility.supports if row.label == name)
+        color = "#0A7F2E" if row.admissible else "#B00020" if row.direction == "downward" or row.exceeded else "#805500"
+        lbl.setText(row.description(fmt=ceil_text))
+        lbl.setStyleSheet(f"font-size: 16px; font-weight: 600; color: {status_text_color(color)};")
 
     def _update_result_labels(self, result: ReactionsResult):
         limits = self._current_limits()
@@ -1129,6 +1258,9 @@ class SemiTrailerReactionsTab(QWidget):
         )
 
     def _start_search(self, *, maximize_margin: bool):
+        if self.variable_ei_active():
+            QMessageBox.warning(self, "Búsqueda", "EI variable solo admite cálculo directo con posiciones fijas.")
+            return
         if self._search_worker is not None and self._search_worker.isRunning():
             QMessageBox.warning(self, "Búsqueda", "Ya hay una búsqueda en curso.")
             return
@@ -1150,6 +1282,8 @@ class SemiTrailerReactionsTab(QWidget):
         worker.failed.connect(self._on_search_failed)
         worker.finished.connect(self._on_search_cleanup)
         self._search_worker = worker
+        self._search_inputs_changed = False
+        self.reaction_model.setEnabled(False)
         worker.start()
 
     def _cancel_search(self):
@@ -1161,6 +1295,11 @@ class SemiTrailerReactionsTab(QWidget):
         self.lbl_progress.setText(text)
 
     def _on_search_finished(self, solution_obj):
+        if self.variable_ei_active():
+            return
+        if self._search_inputs_changed:
+            self.lbl_progress.setText("Resultado de búsqueda descartado: entradas modificadas durante la búsqueda.")
+            return
         if not isinstance(solution_obj, OptimizerSolution):
             self._on_search_failed("La búsqueda devolvió un resultado inválido.")
             return
@@ -1177,6 +1316,7 @@ class SemiTrailerReactionsTab(QWidget):
         self.btn_search.setEnabled(True)
         self.btn_search_best.setEnabled(True)
         self._search_worker = None
+        self._update_search_availability()
 
     def _apply_optimizer_solution(self, solution: OptimizerSolution):
         self.tbl.blockSignals(True)
@@ -1193,8 +1333,8 @@ class SemiTrailerReactionsTab(QWidget):
                     continue
                 load = point_loads[point_idx]
                 point_idx += 1
-                _set_item(self.tbl, row, self.COL_MAG, _fmt_plain(load.value_user, 2))
-                _set_item(self.tbl, row, self.COL_POS, _fmt_plain(load.x_mm, 2))
+                _set_item(self.tbl, row, self.COL_MAG, numeric_text(load.value_user))
+                _set_item(self.tbl, row, self.COL_POS, numeric_text(load.x_mm))
             elif load_type == "Distribuida":
                 if dist_idx >= len(dist_loads):
                     continue
@@ -1202,16 +1342,16 @@ class SemiTrailerReactionsTab(QWidget):
                 dist_idx += 1
                 center = float(load.x0_mm) + 0.5 * float(load.Lq_mm)
                 total_p = float(load.q_user) * float(load.Lq_mm)
-                _set_item(self.tbl, row, self.COL_MAG, _fmt_plain(total_p, 2))
-                _set_item(self.tbl, row, self.COL_POS, _fmt_plain(center, 2))
-                _set_item(self.tbl, row, self.COL_LEN, _fmt_plain(load.Lq_mm, 2))
+                _set_item(self.tbl, row, self.COL_MAG, numeric_text(total_p))
+                _set_item(self.tbl, row, self.COL_POS, numeric_text(center))
+                _set_item(self.tbl, row, self.COL_LEN, numeric_text(load.Lq_mm))
             else:
                 if moment_idx >= len(moment_loads):
                     continue
                 load = moment_loads[moment_idx]
                 moment_idx += 1
-                _set_item(self.tbl, row, self.COL_MAG, _fmt_plain(load.M_user_kgmm, 2))
-                _set_item(self.tbl, row, self.COL_POS, _fmt_plain(load.x_mm, 2))
+                _set_item(self.tbl, row, self.COL_MAG, numeric_text(load.M_user_kgmm))
+                _set_item(self.tbl, row, self.COL_POS, numeric_text(load.x_mm))
         self.tbl.blockSignals(False)
 
         if self.mode.currentIndex() == 1 and solution.x_t_mm is not None and solution.offset_mm is not None:
@@ -1220,4 +1360,6 @@ class SemiTrailerReactionsTab(QWidget):
 
         self.recompute_now()
         if solution.notes:
-            self.note_label.setText("\n".join(solution.notes))
+            # Keep the diagnosis of the actually published solution, plus the
+            # search counts/status. Do not replace it with an earlier candidate.
+            self.note_label.setText(self.note_label.text() + "\n" + "\n".join(solution.notes[-2:]))

@@ -22,9 +22,13 @@ a = Analysis(
     datas=datas,
     hiddenimports=[],
     hookspath=[],
-    hooksconfig={},
+    # SVG export loads its backend dynamically; automatic discovery only sees QtAgg.
+    hooksconfig={"matplotlib": {"backends": ["QtAgg", "SVG"]}},
     runtime_hooks=[],
-    excludes=[],
+    # Explicitly isolate alternative windows/drawing scripts from this app.
+    # Public PDF and check_sections APIs remain available to external callers.
+    excludes=["semi_beam.ui.main_window copy", "semi_beam.ui.section_check_panel-2",
+              "semi_beam.ui.case_state", "legacy.fbd_desktop", "scripts.legacy_fbd_desktop"],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,

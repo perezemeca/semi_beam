@@ -8,6 +8,7 @@ La aplicacion permite cargar geometria longitudinal, apoyos, cargas y secciones;
 
 - [Modelo estructural, unidades, componentes, hipotesis y limitaciones](docs/modelo_estructural.md).
 - [Validacion, benchmarks historicos y cierre de etapa](docs/validacion.md).
+- [Mapa de recorridos vigentes y consumidores de implementaciones coexistentes](docs/rutas_ejecucion.md).
 
 El README funciona como punto de entrada operativo. Las ecuaciones, decisiones de modelado y evidencias de validacion se mantienen en esos documentos para evitar duplicacion.
 
@@ -49,7 +50,7 @@ Es el modo historico y el valor por defecto.
 
 - Usa la configuracion de unidad/ejes y reacciones conocidas.
 - Calcula una carga distribuida equivalente `q` para cerrar equilibrio.
-- Mantiene el comportamiento previo de la aplicacion.
+- Usa las reacciones de entrada para definir el caso base; a posición manual recalcula las reacciones cuando el modelo determina el reparto.
 - Los estudios `.sbeam` antiguos cargan por defecto en este modo.
 - El levante de eje, cuando esta activo, se incorpora al equilibrio final y recalcula reacciones.
 
@@ -72,7 +73,21 @@ En este modo el usuario ingresa directamente las cargas reales en la tabla `Carg
 - Las reacciones, FBD, `V(x)`, `M(x)` y verificacion se calculan desde las cargas reales ingresadas.
 - En Bitren se conserva `Rp2` y su influencia en el resultado.
 
-Limitacion actual: en `Cargas reales`, la posicion del tandem se obtiene desde la geometria/configuracion vigente. No hay todavia un optimizador automatico nuevo de posicion admisible de tandem para este modo.
+En `Acoplado`, `Semirremolque` y `Bitren`, la posición inicial y el botón «Resolver equilibrio» en `Cargas reales` buscan `x_t`: evalúan posiciones cada 50 mm en un intervalo nominal de `Lc/2` a `Lc + 3000 mm`, ajustado por la geometría del apoyo delantero y del direccional cuando existe. Para cada posición se calculan las reacciones desde las cargas. Los valores ingresados de `Rp/Rt/Rd` son máximos admisibles, no reacciones impuestas: intervienen en la admisibilidad y en la selección de posición; al solicitar una nueva sugerencia pueden cambiar `x_t`. Las ediciones ordinarias recalculan en la posición de trabajo conservada.
+
+Entre las posiciones admisibles se elige la de menor porcentaje maximo de uso de los limites. En empate se prefiere la mas cercana al centro del intervalo de busqueda; si persiste, la primera evaluada en orden creciente de `x_t`. Se comprueban sentido ascendente y maximos configurados; una capacidad ausente o cero no acredita cumplimiento. El resultado es el mejor candidato de las posiciones evaluadas segun ese criterio, sin garantia de optimo continuo ni de contacto o estabilidad del vehiculo.
+
+Si ninguna posicion es admisible, se muestra expresamente esa ausencia y se conserva un candidato **diagnostico no admisible o no acreditado**, elegido con el mismo criterio de menor uso maximo y desempate. Sus reacciones y diagramas siguen siendo resultados del equilibrio; no representan una aprobacion del caso. Si ninguna posicion puede calcularse, se informa el error y no se obtiene un candidato.
+
+La primera posición se obtiene automáticamente al completar datos válidos. Desde entonces, «Posición del tándem [mm]» permite mover el grupo y «Resolver equilibrio» solicita expresamente otra sugerencia. El slider usa el intervalo de búsqueda vigente en reales; en equivalente admite desde después del apoyo delantero hasta `Lc + 3000 mm`, incluidos grupos del bitrén fuera del carrozable. Una geometría editada que invalide la posición produce un diagnóstico y conserva el valor para corregirlo.
+
+Durante el arrastre se actualizan posición, reacciones, cuerpo libre y diagramas V/M a intervalos breves, tomando el último movimiento. La deformada y la verificación longitudinal quedan pendientes hasta soltar. El ajuste junto al slider acepta coma o punto decimal; sus flechas suman o restan exactamente 1 mm desde la posición vigente, sin ajustarla a la grilla de búsqueda. En equivalente se conserva la intensidad y el tramo de q; editar los datos del caso renueva esa base antes de publicar resultados. Los estudios con posición de trabajo usan formato `.sbeam` v4; los anteriores siguen abriendo y obtienen su posición inicial al resolver. El DOCX completa la última posición antes de exportar y usa esa misma solución.
+
+En equivalente con tres apoyos, las reacciones prescritas sólo determinan la posición base. Al mover el grupo, se dibujan las cargas y los apoyos, pero se retiran las reacciones y resultados dependientes hasta elegir explícitamente «Tres apoyos: EI constante» en el selector de reparto. Se reutiliza el modelo histórico de cargas reales, sin imponer las tres reacciones de entrada ni tratarlas como máximos. La elección es de sesión: el formato v4 conserva la posición; al reabrir una posición equivalente con tres apoyos fuera de la base se debe confirmar nuevamente el modelo. Con dos apoyos activos el reparto se obtiene directamente por equilibrio.
+
+El resumen distingue «Posición por reacciones prescritas» en equivalente, «Posición seleccionada por capacidades» en reales y la posición de trabajo elegida con el slider. Las entradas se rotulan como reacciones prescritas o máximos admisibles según el modo; el resultado identifica si las reacciones vigentes son prescritas o calculadas. Una búsqueda real muestra admisibles/evaluadas, candidato diagnóstico si no hubo admisibles y vínculo gobernante con su utilización. Los conteos pertenecen únicamente a esa búsqueda: al editar cargas, mover el grupo o conmutar el levante se retiran y se muestra la evaluación a posición fija. Exportar reutiliza esa solución y su resumen, sin ejecutar otro barrido.
+
+Las filas no distinguen tara de carga util: represente explicitamente los pesos transmitidos a la viga, con su posicion o distribucion. Las fuerzas rotuladas `kg` se interpretan como `kgf`; en una fila distribuida la magnitud es la fuerza total, no kgf/mm. La seccion no genera peso propio y el programa no descuenta el peso del grupo de ejes de los maximos ingresados. Rp2 del bitren y el levante activado se incorporan por sus controles especificos: revise que la misma accion fisica no este incluida tambien en una fila de tara u otra carga. En equivalente, q completa el equilibrio con las reacciones prescritas; no identifica por si sola carga util disponible. El caso Lambert y los limites de este balance manual estan documentados en [el plan, §46](docs/confiabilidad_etapa1_2026-11-16.md).
 
 ## Tabla unica de cargas
 
@@ -93,6 +108,8 @@ Uso por tipo:
 - `Longitud` aplica solo a cargas distribuidas.
 
 La tabla se guarda y restaura en estudios `.sbeam`. Tambien se conserva compatibilidad con estructuras legacy de cargas separadas cuando existen.
+
+En ambas tablas de cargas se admiten distribuidas superpuestas: cada fila aporta su fuerza total sobre su propia longitud, con intensidad `fuerza / longitud`. En el tramo común se suman las intensidades, incluso si dos filas son idénticas. Las filas se conservan separadas en pantalla, estudio y DOCX; en modo equivalente también se superponen con la `q` automática que completa el equilibrio. Se mantienen las validaciones de longitud positiva, inicio no negativo y dominio propias de cada modelo.
 
 ## Reglas de posicion respecto de L
 
@@ -132,7 +149,11 @@ El levante de eje simula una carga puntual descendente automatica.
 - Configuraciones con direccional: agrega `1300 kg`.
 - Configuraciones de 2 o 3 ejes: levante del primer eje agrega `1200 kg`.
 - El levante entra en el equilibrio final.
-- No recalcula la posicion geometrica del tandem `x_t`.
+- Con direccional levantado, se retira ese apoyo del cálculo final. Su coordenada geométrica `x_d` sigue definiendo dónde se aplica la carga de levante.
+- En modo equivalente se conservan `q`, su tramo y `x_t` al conmutar el levante. Con tres apoyos y reacciones prescritas, fuera de la posición base se informa que el modelo no determina el reparto y se permite elegir explícitamente el modelo existente con EI constante.
+- En ambos modos, levantar o bajar conserva exactamente la posición de trabajo `x_t`. Se recalculan las reacciones y se muestran sobrecargas o incompatibilidades en esa geometría; no se busca otra posición.
+- En el levante del primer eje sin direccional se conservan los apoyos resultantes de los grupos; el modelo no elimina un apoyo individual de cada grupo.
+- Es una selección manual; no simula automáticamente contacto ni suspensión.
 - Si recalcula reacciones para cerrar `V(x)` y `M(x)`.
 - En Bitren, el recalculo considera `Rp2`.
 
@@ -141,8 +162,9 @@ El levante de eje simula una carga puntual descendente automatica.
 El offset del direccional se ingresa en la UI desde la posicion del segundo eje.
 
 - Rango normativo permitido: `2400 mm` a `4000 mm`.
-- La app puede transformar internamente ese valor si el calculo usa otra referencia.
-- La UI debe hablar en terminos de la referencia del usuario: distancia desde el segundo eje.
+- El resumen de pantalla y DOCX muestra tanto el offset ingresado desde el segundo eje al direccional como la distancia efectiva del direccional al centro del grupo. Para 1+2, suma 625 mm: una entrada de 2.425 mm produce una distancia efectiva de 3.050 mm y `x_d = x_t - 3050 mm`.
+- El selector identifica la configuración; los offsets predeterminados no se muestran como si fueran valores vigentes. Se conservan los identificadores de configuración de los estudios anteriores.
+- Las posiciones del diagrama, slider, resumen y tablas de apoyos usan el mismo formato decimal, sin elevar las cotas al entero siguiente. El formato visual no modifica la precisión interna.
 
 ## Calculo y verificacion
 
@@ -274,6 +296,7 @@ Los estudios `.sbeam` guardan/restauran:
 - Modo de carga activo.
 - Tabla de cargas.
 - Estado de levante.
+- Posición de trabajo del tándem, incluida su precisión decimal (formato v4).
 - Configuracion de verificador de seccion.
 - Datos necesarios para restaurar estudios legacy.
 
@@ -282,6 +305,8 @@ Los estudios viejos sin `load_mode` cargan con `Carga distribuida equivalente`.
 ## Memoria DOCX
 
 La exportacion DOCX documenta resultados principales del estudio y del verificador.
+
+Incluye el resumen de posición vigente de pantalla, con la geometría efectiva y, sólo cuando corresponde a las entradas actuales, el resultado de la búsqueda ejecutada. Tras mover el slider o editar datos, actualiza la solución a posición fija antes de exportar; no busca otra posición ni reutiliza conteos anteriores.
 
 - En modo `Carga distribuida equivalente`, mantiene la logica historica y reporta la `q` calculada.
 - En modo `Cargas reales`, la `q` equivalente figura como no aplicada/no utilizada cuando corresponde.
@@ -312,7 +337,7 @@ Entrada alternativa:
 
 ## Validaciones
 
-Estado de cierre verificado: `174 passed`. La matriz de cobertura y los benchmarks Bitren reproducidos estan en [docs/validacion.md](docs/validacion.md).
+Referencia historica del 18 de septiembre de 2026: `174 passed`, documentada en [docs/validacion.md](docs/validacion.md). Las validaciones posteriores y su alcance por etapa estan en [el plan de confiabilidad](docs/confiabilidad_etapa1_2026-11-16.md); ese conteo historico no describe por si solo el arbol local actual.
 
 Instalar dependencias de desarrollo:
 
@@ -401,11 +426,34 @@ Assets incluidos por el `.spec`:
 - `src/semi_beam/services/memoria_calculo_docx.py`: exportador DOCX.
 - `calculeitor.spec`: configuracion de PyInstaller.
 
+## Controles y trazabilidad del estudio
+
+En equivalente, **q debe ser descendente**. Un resultado q<0 se conserva para
+diagnóstico, con su signo y equilibrio, pero UI y DOCX lo identifican como
+incompatible con el contrato de diseño. q=0 no requiere carga adicional.
+
+En las pestañas de unidad, «Trazabilidad de pesos y controles independientes»
+registra la procedencia de la tara, geometría de referencia, pesos incluidos y
+descuentos ya usados para máximos netos. Es un inventario manual: no genera peso
+propio, no repite descuentos ni deduce duplicaciones por igualdad de filas.
+La solución y el DOCX enumeran las acciones aplicadas y su origen.
+
+En Bitren puede declararse además un **máximo vertical independiente del enganche
+posterior**, con identificación de unidad/enganche, fuente y condición aplicable.
+Vacío significa no definido; cero es un máximo nulo explícito. Rp2 sigue siendo
+una única carga descendente. El control no sustituye el de los apoyos ni acredita
+el enganche real: su conclusión se limita al máximo y condición declarados.
+
+Los estudios anteriores abren con estos datos sin especificar. Al guardar
+metadatos nuevos no vacíos se utiliza `.sbeam` versión 3; lectores anteriores
+deben rechazarla para no perder los controles/trazabilidad. Sin esos datos se
+conserva versión 1 o 2 según el modelo. No se guarda un certificado por escribir
+una referencia documental.
+
 ## No implementado
 
 No documentar como disponible:
 
-- Optimizador automatico nuevo de posicion admisible de tandem en `Cargas reales`.
 - Subcasos o plantillas de contenedor, maquinaria o carga concentrada.
 - Modo `Cargas reales` en `Calculo y verificacion`.
 

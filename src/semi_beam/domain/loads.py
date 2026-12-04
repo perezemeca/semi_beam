@@ -20,7 +20,7 @@ class DistUniform:
 class PointMoment:
     label: str
     x_mm: float
-    M_user_kgmm: float  # kg·mm (+ CCW / sagging+)
+    M_user_kgmm: float  # kg·mm: par externo positivo antihorario (CCW+)
 
 
 @dataclass(frozen=True)

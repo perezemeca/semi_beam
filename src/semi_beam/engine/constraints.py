@@ -10,6 +10,20 @@ def dist_interval(center: float, length: float) -> Tuple[float, float]:
     return float(center) - half, float(center) + half
 
 
+def input_dist_interval(center: float, length: float) -> Tuple[float, float]:
+    """Manual load interval: x=0 is the origin, not the first support.
+
+    No tolerance/clipping and no universal upper bound: historical routes may
+    accept positions beyond the cargo length. Model-specific bounds still apply.
+    """
+    start, end = dist_interval(center, length)
+    if start < 0.0:
+        raise ValueError(
+            f"La carga distribuida empieza en {start:g} mm, antes del origen de la viga (x=0)."
+        )
+    return start, end
+
+
 def clip_interval(a: float, b: float, lo: float, hi: float) -> Tuple[float, float]:
     aa = max(float(lo), min(float(hi), float(a)))
     bb = max(float(lo), min(float(hi), float(b)))

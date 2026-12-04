@@ -216,5 +216,5 @@ class DiagramHoverInspector:
 
 
 def _format_number(value: float, decimals: int) -> str:
-    text = f"{float(value):,.{int(decimals)}f}"
-    return text.replace(",", "_").replace(".", ",").replace("_", ".")
+    from semi_beam.ui.number_presentation import ceil_text
+    return ceil_text(value, grouped=True)

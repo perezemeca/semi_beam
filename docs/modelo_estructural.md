@@ -36,11 +36,48 @@ La interfaz conserva la convención histórica de expresar fuerzas como `kg`. Me
 | Tensiones | kgf/cm² | kg/cm² |
 | Módulo elástico para flecha | `E = 21000 kgf/mm²` | `21000 kg/mm²` en la UI |
 
-Los signos internos de fuerzas son positivos hacia arriba. Las cargas `P` y `q` positivas para el usuario actúan hacia abajo; las reacciones `RA`, `RB`, `Rk`, `Rt`, `Rd` y `Rp1` positivas actúan hacia arriba. El momento puntual interno positivo es antihorario. Las verificaciones resistentes usan `|M|`.
+Los signos internos de fuerzas son positivos hacia arriba. Las cargas `P` y `q` positivas para el usuario actúan hacia abajo; las reacciones `RA`, `RB`, `Rk`, `Rt`, `Rd` y `Rp1` positivas actúan hacia arriba. El **par externo** puntual `C = M_user_kgmm` positivo es antihorario; la normalización conserva ese signo en `M_internal`. El **momento flector interno** `M(x)` positivo es sagante. No son la misma magnitud: un par externo positivo produce un salto negativo en `M(x)`. Las verificaciones resistentes usan `|M|`.
 
 ## Equilibrio y diagramas
 
 El motor impone equilibrio de fuerzas verticales y momentos con precisión de punto flotante. Las reacciones resueltas se incorporan a las mismas listas de cargas que alimentan los diagramas. `V(x)` y `M(x)` se obtienen por superposición de fuerzas puntuales, cargas uniformes y momentos puntuales. Los saltos debidos a acciones concentradas se conservan explícitamente al muestrear los diagramas.
+
+### Signos de los pares y equilibrio del corte (corrección F01, 2026-11-16)
+
+Se toma `x` hacia la derecha e `y` hacia arriba. En el cuerpo libre **a la izquierda de un corte**, el cortante positivo actúa hacia abajo sobre la cara cortada y el momento interno positivo actúa antihorario sobre esa cara. Las acciones sobre el otro cuerpo libre son opuestas. Esquemáticamente:
+
+```text
+        Fy_i ↑       C_j ↺                  corte
+   ──────────┴────────┴──────────────────────│
+   x_i              x_j                    x│ ↓ V(x), ↺ M(x)
+```
+
+Con fuerzas puntuales `F_i` positivas hacia arriba, distribuida `w` positiva hacia arriba y pares externos `C_j` positivos antihorarios, el equilibrio global es:
+
+\[
+\sum_i F_i+\int w(\xi)\,d\xi=0,\qquad
+\sum_i F_i x_i+\int w(\xi)\xi\,d\xi+\sum_j C_j=0.
+\]
+
+Las sumas incluyen las reacciones. En el corte izquierdo, la fuerza ascendente a su izquierda produce un momento horario respecto del corte:
+
+\[
+\sum_{x_i\le x}F_i+\int_{\xi\le x}w(\xi)\,d\xi-V(x)=0,
+\]
+\[
+M(x)-\sum_{x_i\le x}F_i(x-x_i)
+-\int_{\xi\le x}w(\xi)(x-\xi)\,d\xi+\sum_{x_j\le x}C_j=0.
+\]
+
+Por lo tanto cada par aporta **\(-C_j H(x-x_j)\)** al momento. El evaluador toma `H(0)=1`, es decir, el valor derecho. En tramos regulares `dM/dx=V` y `dV/dx=w`. Al cruzar un par aislado:
+
+\[
+M(x_j^+)-M(x_j^-)=-C_j,\qquad V(x_j^+)-V(x_j^-)=0.
+\]
+
+Si coincide una fuerza puntual, el salto de `V` proviene de esa fuerza. Para un par en el extremo izquierdo libre de acciones a su izquierda, `M(0+)=-C`; en el extremo derecho, `M(L-)=C` cuando no hay acciones a su derecha. Un apoyo interior con voladizo no exige `M=0`. Solo se exige cierre fuera del sistema completo equilibrado.
+
+Evidencia: `engine/reactions.py::_sum_internal_contributions`, `engine/equilibrium.py::_sum_known_contributions` y `engine/diagrams.py::VMDiagram._eval_M_array/_jump_at`, bajo `src/semi_beam/`. El dibujo del par en `view/renderer_fbd.py::_draw_moment_px` ya representa valores positivos antihorarios. La corrección resta el par en ambos procedimientos de diagrama; no cambia su valor de entrada ni el formato de los estudios. Los resultados de estudios con pares pueden cambiar al recalcularlos. Para referencias independientes, tolerancias y limitaciones de integración hiperestática, consultar el [seguimiento F01 del plan de confiabilidad](confiabilidad_etapa1_2026-11-16.md#15-corrección-exclusiva-de-f01-2026-11-16).
 
 ## Propiedades de una sección compuesta
 
@@ -65,7 +102,7 @@ Todos los rectángulos incluidos participan como una única sección solidaria. 
 | Dos vigas principales doble T | Siempre presentes. Cada viga tiene alas de `127 mm`; las vigas se ubican simétricamente entre las caras transversales `-516/-389 mm` y `389/516 mm`. | La altura y el espesor del alma dependen de estación. Los espesores de alas son globales. | Ambas vigas reciben el momento total mediante la inercia total de la pareja. |
 | Alas superior e inferior | Un rectángulo superior y uno inferior por viga. | Ancho fijo y espesor global seleccionado. Participación continua. | Solidarias con el alma y con los componentes activados. |
 | Alma simple | Centrada bajo cada par de alas. | Altura y espesor interpolables entre estaciones. | Placa vertical solidaria con las alas. |
-| Doble alma | Por fila reemplaza el alma simple por dos chapas simétricas en cada viga. La entrada `d alma` es la distancia desde el centro geométrico del ala hasta la cara interna; la luz libre es `2d`. | Activación discreta por estación. Si está activa en dos estaciones consecutivas, su separación se interpola. | Las dos almas colaboran con las alas como una sola sección. |
+| Alma (1–3) | Por fila: una central; dos laterales con 90 mm entre caras interiores; o las mismas laterales más una central. Comparten el espesor de fila. | Cantidad discreta por estación; separación fija, sin interpolación. | Todas las almas colaboran con las alas como una sola sección. Ver [compatibilidad](almas_seccion.md). |
 | Bastidores laterales | Dos perfiles C en `x = ±1250 mm`, abiertos hacia el centro. Espesor fijo `4,7625 mm`, alas de `45 mm` y altura global entre `130` y `170 mm`. | Activación global booleana; si están activos, participan en todo el perfil consultado. | Se consideran siempre estructurales y solidarios. Su material resistente se trata como SAE1010. |
 | Refuerzo de bastidor | Dos chapas verticales en `x = ±1210 mm`, paralelas al alma del bastidor. Su espesor es global. | Activación global, condicionada a que el bastidor esté activo. | Solidario con el perfil C; no existe estructuralmente sin bastidor. |
 | Piso | Placa centrada en `x = 0`, apoyada sobre las alas superiores. Ancho global editable, inicialmente `2430 mm`; espesor y material globales. | Activación global booleana y participación continua. | Se supone vinculado para actuar con la sección; la unión no se dimensiona. |

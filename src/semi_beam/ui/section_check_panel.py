@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from semi_beam.ui.number_presentation import ceil_text, fixed_text, section_axes
+
 import math
 import os
 import tempfile
@@ -8,9 +10,9 @@ from typing import Any, Callable, Dict, Optional, List
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QBrush
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
+    QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
     QComboBox, QPushButton, QTableWidget, QTableWidgetItem, QSizePolicy,
-    QFileDialog, QMessageBox, QStyle, QCheckBox, QAbstractItemView
+    QFileDialog, QMessageBox, QStyle, QCheckBox, QAbstractItemView, QSpinBox, QAbstractSpinBox
 )
 
 import matplotlib
@@ -20,7 +22,28 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backend_bases import MouseButton
 from matplotlib.patches import FancyArrowPatch
 
-from semi_beam.sections.i_section import CompositeSection, ISection, IN_TO_MM, SectionRect
+from semi_beam.sections.shear_check import shear_check_data, shear_numeric_data, composite_shear_numeric_data
+from semi_beam.sections.i_section import CompositeSection, ISection, SectionRect
+from semi_beam.engine.variable_ei import VariableEIResult
+from semi_beam.services.deflection_scope import DeflectionUnavailable
+from semi_beam.sections.longitudinal_profile import (
+    SectionGeometry, SectionStation, LongitudinalSectionProfile,
+    WebGeometryError, build_web_rects, in_to_mm as _in_to_mm,
+    BASTIDOR_LATERAL_DISTANCIA_MM,
+    BASTIDOR_LATERAL_ESPESOR_MM,
+    BASTIDOR_LATERAL_ALA_MM,
+    CHAPON_ANCHO_MM,
+    FRAME_REINFORCEMENT_OFFSET_FROM_BASTIDOR_MM,
+    VIGA_LEFT_FACE_INTERIOR_MM,
+    VIGA_LEFT_FACE_EXTERIOR_MM,
+    VIGA_RIGHT_FACE_INTERIOR_MM,
+    VIGA_RIGHT_FACE_EXTERIOR_MM,
+)
+from semi_beam.sections.web_configuration import normalize_section_webs, WEB_CLEAR_GAP_MM
+from semi_beam.sections.component_check import (base_component_rects, component_material_for_rect, component_flex_checks)
+from semi_beam.sections.longitudinal_check import (
+    LongitudinalResult, diagram_signature, evaluate_longitudinal, summary_lines,
+)
 from semi_beam.sections.flex_check import M_ZERO_TOL_KGCM, compute_flex_row, is_fs_compliant
 from semi_beam.services.memoria_calculo_docx import (
     MemoriaHeader,
@@ -29,6 +52,7 @@ from semi_beam.services.memoria_calculo_docx import (
 )
 from semi_beam.ui.numeric_delegate import (
     NullableFloatDelegate,
+    DecimalDisplayDelegate,
     SpinBoxDelegate,
     FlexibleDoubleSpinBox,
     apply_table_readability_style,
@@ -39,14 +63,13 @@ from semi_beam.ui.numeric_delegate import (
     TABLE_READONLY_BG,
     TABLE_TEXT_COLOR,
 )
-from semi_beam.ui.number_parsing import try_parse_user_float
+from semi_beam.ui.number_parsing import try_parse_user_float, numeric_text, number_input_help
+from semi_beam.ui.numeric_delegate import table_color, read_numeric_cell
 
-from semi_beam.materials.material_db import MaterialDB, default_materials_path
+from semi_beam.materials.material_db import MaterialDB, default_materials_path, MPA_TO_KGCM2
+from semi_beam.materials.applicability import assess_checks, resolve_applicability
 
 
-BASTIDOR_LATERAL_DISTANCIA_MM = 1250.0
-BASTIDOR_LATERAL_ESPESOR_MM = 4.7625
-BASTIDOR_LATERAL_ALA_MM = 45.0
 BASTIDOR_LATERAL_ALTURA_DEFAULT_MM = 170.0
 BASTIDOR_LATERAL_ALTURA_MIN_MM = 130.0
 BASTIDOR_LATERAL_ALTURA_MAX_MM = 170.0
@@ -59,24 +82,14 @@ PISO_ESPESOR_OPTIONS_MM = (
     ('3/16" - 4.7625 mm', 4.7625),
 )
 CHAPON_MATERIAL_ID = "SAE1010"
-CHAPON_ANCHO_MM = 1050.0
 CHAPON_LENGTH_DEFAULT_MM = 2000.0
 CHAPON_ESPESOR_OPTIONS_MM = (
     ('1/4" - 6.35 mm', 6.35),
     ('5/16" - 7.9375 mm', 7.9375),
     ('3/8" - 9.525 mm', 9.525),
 )
-FRAME_REINFORCEMENT_OFFSET_FROM_BASTIDOR_MM = 40.0
 FRAME_REINFORCEMENT_THICKNESS_OPTIONS = ["3/16", "1/4", "5/16", "3/8"]
-VIGA_LEFT_FACE_INTERIOR_MM = -389.0
-VIGA_LEFT_FACE_EXTERIOR_MM = -516.0
-VIGA_RIGHT_FACE_INTERIOR_MM = 389.0
-VIGA_RIGHT_FACE_EXTERIOR_MM = 516.0
 FLEX_NO_DEMAND_TEXT = "Sin demanda a flexión"
-
-
-def _in_to_mm(v_in: float) -> float:
-    return float(v_in) * IN_TO_MM
 
 
 def _parse_frac_in(text: str) -> float:
@@ -120,62 +133,34 @@ def _fmt2(v: float) -> str:
     return s
 
 
-def _fmt_int(v: float) -> str:
-    return str(int(round(float(v), 0)))
+def _export_cell(table, row, column):
+    text = _get_text(table, row, column)
+    number, separator, status = text.partition(" — ")
+    value = _try_float(number)
+    return _fmt2(value) + separator + status if value is not None else text
+
+
+def _fmt_dimension(v: float) -> str:
+    return fixed_text(v)
 
 
 def _fmt_in_mm(text_in: str) -> str:
     v_in = _parse_frac_in(text_in)
-    return f"{text_in} - {_fmt2(_in_to_mm(v_in))} mm"
+    return f"{text_in} - {fixed_text(_in_to_mm(v_in))} mm"
 
 
 def _is_no_flex_demand(M_kgcm: Optional[float]) -> bool:
     return M_kgcm is not None and abs(float(M_kgcm)) <= M_ZERO_TOL_KGCM
 
 
-class DoubleWebGeometryError(ValueError):
-    pass
-
-
-def build_web_rects(
-    *,
-    b_f_mm: float,
-    t_web_mm: float,
-    h_web_mm: float,
-    y0_mm: float,
-    double_web_enabled: bool,
-    double_web_inner_face_offset_mm: Optional[float],
-    x_center_mm: float = 0.0,
-    label_prefix: str = "alma",
-) -> list[SectionRect]:
-    b_f = float(b_f_mm)
-    t = float(t_web_mm)
-    h = float(h_web_mm)
-    y0 = float(y0_mm)
-    xc = float(x_center_mm)
-
-    if not double_web_enabled:
-        return [SectionRect(xc - t / 2.0, y0, t, h, label_prefix)]
-
-    if double_web_inner_face_offset_mm is None:
-        raise DoubleWebGeometryError("Falta distancia de doble alma.")
-    d = float(double_web_inner_face_offset_mm)
-    if d < 0.0:
-        raise DoubleWebGeometryError("La distancia de doble alma no puede ser negativa.")
-    if d + t > b_f / 2.0:
-        raise DoubleWebGeometryError("La doble alma excede el ancho de la planchuela.")
-
-    return [
-        SectionRect(xc - d - t, y0, t, h, f"{label_prefix}_izq"),
-        SectionRect(xc + d, y0, t, h, f"{label_prefix}_der"),
-    ]
 
 
 def _configure_combo_for_contents(cmb: QComboBox) -> None:
-    cmb.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+    cmb.setStyleSheet(combo_cell_style())
+    cmb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
     cmb.setMinimumContentsLength(0)
     cmb.setMinimumWidth(0)
-    cmb.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+    cmb.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def _apply_width() -> None:
         text = cmb.currentText() or ""
@@ -184,7 +169,7 @@ def _configure_combo_for_contents(cmb: QComboBox) -> None:
         frame_w = max(cmb.style().pixelMetric(QStyle.PixelMetric.PM_DefaultFrameWidth, None, cmb), 1)
         arrow_w = 28
         padding_w = 18
-        cmb.setFixedWidth(max(56, text_w + (2 * frame_w) + arrow_w + padding_w))
+        cmb.setMinimumWidth(text_w + (2 * frame_w) + arrow_w + padding_w)
 
     cmb.currentTextChanged.connect(lambda _t: _apply_width())
     _apply_width()
@@ -200,23 +185,21 @@ def _configure_table_combo_for_cell(cmb: QComboBox) -> None:
 class SectionCheckPanel(QWidget):
     inertia_inputs_changed = Signal()
 
-    COL_SEC = 0
-    COL_X = 1
-    COL_HWEB = 2
-    COL_TWEB = 3
-    COL_DOUBLE_WEB = 4
-    COL_DOUBLE_WEB_OFFSET = 5
-    COL_FS = 6
-    COL_M = 7
+    COL_X = 0
+    COL_HWEB = 1
+    COL_TWEB = 2
+    COL_WEB_COUNT = 3
+    COL_FS = 4
+    COL_M = 5
 
-    COL_JX = 8
-    COL_YBAR = 9
-    COL_CMAX = 10
-    COL_WCRIT = 11
-    COL_WREQ = 12
-    COL_SIGMAX = 13
+    COL_JX = 6
+    COL_YBAR = 7
+    COL_CMAX = 8
+    COL_WCRIT = 9
+    COL_WREQ = 10
+    COL_SIGMAX = 11
 
-    INPUT_ITEM_COLUMNS = (COL_X, COL_HWEB, COL_DOUBLE_WEB_OFFSET)
+    INPUT_ITEM_COLUMNS = (COL_X, COL_HWEB)
     RESULT_COLUMNS = (COL_FS, COL_M, COL_JX, COL_YBAR, COL_CMAX, COL_WCRIT, COL_WREQ, COL_SIGMAX)
 
     TFLANGE_OPTIONS = ["5/16", "3/8", "7/16", "1/2", "5/8", "3/4"]
@@ -233,6 +216,10 @@ class SectionCheckPanel(QWidget):
         self._base_geometry_includes_piso = False
         self._pending_recompute_after_edit = False
         self._row_flex_ok: dict[int, Optional[bool]] = {}
+        self._longitudinal_context = None
+        self._longitudinal_cache = None
+        self._longitudinal_result = None
+        self._longitudinal_pending = False
 
         self.mat_db: Optional[MaterialDB] = None
         self._load_material_db()
@@ -241,9 +228,11 @@ class SectionCheckPanel(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(10)
 
-        form = QFormLayout()
-        form.setRowWrapPolicy(QFormLayout.WrapAllRows)
-        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        form = QGridLayout()
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(8)
+        form.setColumnStretch(0, 1)
+        form.setColumnStretch(1, 1)
 
         self.cmb_t_top = QComboBox()
         self.cmb_t_bot = QComboBox()
@@ -252,7 +241,7 @@ class SectionCheckPanel(QWidget):
         _configure_combo_for_contents(self.cmb_t_top)
         _configure_combo_for_contents(self.cmb_t_bot)
 
-        self.lbl_bf = QLabel("5.0 in - 127 mm")
+        self.lbl_bf = QLabel("5.00 in - 127.00 mm")
         self.lbl_info = QLabel("Cálculo: 2 vigas idénticas (I y Wdisp se duplican).")
         self.lbl_info.setWordWrap(True)
 
@@ -265,7 +254,7 @@ class SectionCheckPanel(QWidget):
         _configure_combo_for_contents(self.cmb_mat_web)
         _configure_combo_for_contents(self.cmb_mat_piso)
 
-        self.n_min = FlexibleDoubleSpinBox()
+        self.n_min = FlexibleDoubleSpinBox(input_decimals=2)
         self.n_min.setRange(1.0, 100.0)
         self.n_min.setDecimals(2)
         self.n_min.setValue(2.9)
@@ -278,7 +267,7 @@ class SectionCheckPanel(QWidget):
         self.chk_bastidor_lateral_structural.toggled.connect(
             lambda checked: self.chk_bastidor_lateral_structural.setChecked(True) if not checked else None
         )
-        self.n_bastidor_lateral_altura = FlexibleDoubleSpinBox()
+        self.n_bastidor_lateral_altura = FlexibleDoubleSpinBox(input_decimals=2)
         self.n_bastidor_lateral_altura.setRange(
             BASTIDOR_LATERAL_ALTURA_MIN_MM,
             BASTIDOR_LATERAL_ALTURA_MAX_MM,
@@ -289,7 +278,7 @@ class SectionCheckPanel(QWidget):
         self.n_bastidor_lateral_altura.setSuffix(" mm")
 
         self.chk_piso = QCheckBox("Agregar piso")
-        self.n_piso_width = FlexibleDoubleSpinBox()
+        self.n_piso_width = FlexibleDoubleSpinBox(input_decimals=2)
         self.n_piso_width.setRange(0.01, 100000.0)
         self.n_piso_width.setDecimals(1)
         self.n_piso_width.setSingleStep(10.0)
@@ -320,31 +309,43 @@ class SectionCheckPanel(QWidget):
 
         self._populate_material_combos()
 
-        form.addRow("Material planchuela superior:", self.cmb_mat_top)
-        form.addRow("Material planchuela inferior:", self.cmb_mat_bot)
-        form.addRow("Material alma:", self.cmb_mat_web)
-        form.addRow("Material piso:", self.cmb_mat_piso)
-        form.addRow("Espesor planchuela superior - 5.0 in - 127 mm:", self.cmb_t_top)
-        form.addRow("Espesor planchuela inferior - 5.0 in - 127 mm:", self.cmb_t_bot)
-        form.addRow("FS mínimo:", self.n_min)
-        form.addRow(self.chk_bastidor_lateral)
-        form.addRow("Altura bastidor lateral:", self.n_bastidor_lateral_altura)
-        form.addRow(self.chk_piso)
-        form.addRow("Ancho piso [mm]:", self.n_piso_width)
-        form.addRow("Espesor piso:", self.cmb_espesor_piso)
-        form.addRow(self.chk_chapon)
-        form.addRow("Largo chapón [mm]:", self.n_chapon_length)
-        form.addRow("Espesor chapón SAE 1010:", self.cmb_espesor_chapon)
-        form.addRow(self.chk_frame_reinforcement)
-        form.addRow("Espesor refuerzo de bastidor:", self.cmb_frame_reinforcement_thickness)
+        control_rows = (
+            (("Material planchuela superior:", self.cmb_mat_top),
+             ("Material planchuela inferior:", self.cmb_mat_bot)),
+            (("Espesor planchuela superior:", self.cmb_t_top),
+             ("Espesor planchuela inferior:", self.cmb_t_bot)),
+            (("Material alma:", self.cmb_mat_web), ("Material piso:", self.cmb_mat_piso)),
+            ((None, self.chk_piso), (None, self.chk_chapon)),
+            (("Ancho piso [mm]:", self.n_piso_width), ("Largo chapón [mm]:", self.n_chapon_length)),
+            (("Espesor piso:", self.cmb_espesor_piso), ("Espesor chapón SAE 1010:", self.cmb_espesor_chapon)),
+            ((None, self.chk_bastidor_lateral), (None, self.chk_frame_reinforcement)),
+            (("Altura bastidor lateral:", self.n_bastidor_lateral_altura),
+             ("Espesor refuerzo de bastidor:", self.cmb_frame_reinforcement_thickness)),
+            (("FS mínimo:", self.n_min),),
+        )
+        tab_controls = []
+        for row, columns in enumerate(control_rows):
+            for column, (text, control) in enumerate(columns):
+                if text is None:
+                    form.addWidget(control, row * 2, column, 2, 1)
+                else:
+                    label = QLabel(text)
+                    label.setWordWrap(True)
+                    label.setBuddy(control)
+                    form.addWidget(label, row * 2, column)
+                    form.addWidget(control, row * 2 + 1, column)
+                tab_controls.append(control)
+        for combo in (self.cmb_t_top, self.cmb_t_bot):
+            combo.setToolTip("Ancho de planchuela: 5.00 in - 127.00 mm")
 
         lay.addLayout(form)
-        lay.addWidget(self.lbl_info)
 
         # Preview
         self.fig = plt.Figure(figsize=(3.8, 2.5))
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvas(self.fig)
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.canvas.setMinimumHeight(self.fontMetrics().height() * 8)
         self.fig.subplots_adjust(left=0, right=1, bottom=0, top=1)
         self._preview_home_xlim: Optional[tuple[float, float]] = None
         self._preview_home_ylim: Optional[tuple[float, float]] = None
@@ -356,12 +357,15 @@ class SectionCheckPanel(QWidget):
         self._connect_preview_interaction()
         lay.addWidget(self.canvas)
 
-        lay.addWidget(QLabel("Secciones: cargar x, h_viga y Espesor. M se autocompleta desde M(x)."))
+        lay.addWidget(self.lbl_info)
+        help_label = QLabel("Secciones: cargar x, h_viga y Espesor. M se autocompleta desde M(x).")
+        help_label.setWordWrap(True)
+        lay.addWidget(help_label)
 
         # Tabla
-        self.tbl = QTableWidget(8, 14)
+        self.tbl = QTableWidget(8, 12)
         self.tbl.setHorizontalHeaderLabels([
-            "Sección", "x [mm]", "h_viga [mm]", "Espesor", "Doble alma", "d alma [mm]", "FS", "M [kg·cm]",
+            "x [mm]", "h_viga [mm]", "Espesor", "Alma", "FS", "M [kg·cm]",
             "Jx [cm^4]", "ȳ [cm]", "c_max [cm]", "Wdisp [cm^3]", "Wnec [cm^3]", "σmax [kg/cm²]"
         ])
         self.tbl.horizontalHeaderItem(self.COL_WCRIT).setToolTip(
@@ -375,23 +379,19 @@ class SectionCheckPanel(QWidget):
         apply_table_readability_style(self.tbl)
 
         self._tweb_widgets: List[QComboBox] = []
-        self._double_web_widgets: List[QCheckBox] = []
+        self._web_count_widgets: List[QSpinBox] = []
         for r in range(self.tbl.rowCount()):
-            _set_item(self.tbl, r, self.COL_SEC, str(r + 1))
             _set_item(self.tbl, r, self.COL_X, "")
             _set_item(self.tbl, r, self.COL_HWEB, "")
-            _set_item(self.tbl, r, self.COL_DOUBLE_WEB, "")
-            _set_item(self.tbl, r, self.COL_DOUBLE_WEB_OFFSET, "")
+            _set_item(self.tbl, r, self.COL_WEB_COUNT, "")
             _set_item(self.tbl, r, self.COL_FS, "")
             _set_item(self.tbl, r, self.COL_M, "")
             for c in [self.COL_JX, self.COL_YBAR, self.COL_CMAX, self.COL_WCRIT, self.COL_WREQ, self.COL_SIGMAX]:
                 _set_item(self.tbl, r, c, "")
 
-            _set_item_editable(self.tbl, r, self.COL_SEC, False)
             _set_item_editable(self.tbl, r, self.COL_X, True)
             _set_item_editable(self.tbl, r, self.COL_HWEB, True)
-            _set_item_editable(self.tbl, r, self.COL_DOUBLE_WEB, False)
-            _set_item_editable(self.tbl, r, self.COL_DOUBLE_WEB_OFFSET, False)
+            _set_item_editable(self.tbl, r, self.COL_WEB_COUNT, False)
             _set_item_editable(self.tbl, r, self.COL_FS, False)
             _set_item_editable(self.tbl, r, self.COL_M, False)
             for c in [self.COL_JX, self.COL_YBAR, self.COL_CMAX, self.COL_WCRIT, self.COL_WREQ, self.COL_SIGMAX]:
@@ -407,29 +407,49 @@ class SectionCheckPanel(QWidget):
             self.tbl.setCellWidget(r, self.COL_TWEB, cmb)
             self._tweb_widgets.append(cmb)
 
-            chk_double_web = QCheckBox()
-            chk_double_web.toggled.connect(lambda _checked, rr=r: self._on_double_web_row_changed(rr))
-            self.tbl.setCellWidget(r, self.COL_DOUBLE_WEB, chk_double_web)
-            self._double_web_widgets.append(chk_double_web)
-            self._sync_double_web_row_controls(r)
+            count = QSpinBox()
+            count.setRange(1, 3)
+            count.setSingleStep(1)
+            count.setValue(1)
+            count.setAccessibleName(f"Alma · sección {r + 1}")
+            count.valueChanged.connect(lambda _value, rr=r: self._on_web_count_changed(rr))
+            self.tbl.setCellWidget(r, self.COL_WEB_COUNT, count)
+            self._web_count_widgets.append(count)
+
+        # Keep the metric unit visible with the longer two-decimal labels.
+        thickness_combo = self._tweb_widgets[0]
+        thickness_width = max(thickness_combo.fontMetrics().horizontalAdvance(thickness_combo.itemText(i))
+                              for i in range(thickness_combo.count()))
+        self.tbl.setColumnWidth(self.COL_TWEB, thickness_width + 50)
 
         # Delegates numéricos
         x_delegate = NullableFloatDelegate(self, decimals=2, minv=-1e12, maxv=1e12)
-        hweb_delegate = SpinBoxDelegate(self, minv=0.0, maxv=5000.0, decimals=1, step=10.0)
-        double_web_offset_delegate = NullableFloatDelegate(self, decimals=2, minv=0.0, maxv=1e12)
-        for delegate in (x_delegate, hweb_delegate, double_web_offset_delegate):
+        hweb_delegate = SpinBoxDelegate(self, minv=0.0, maxv=5000.0, input_decimals=2)
+        for delegate in (x_delegate, hweb_delegate):
             delegate.closeEditor.connect(self._on_input_editor_closed)
+            delegate.inputEdited.connect(self._input_cell_edited)
         self.tbl.setItemDelegateForColumn(self.COL_X, x_delegate)
         self.tbl.setItemDelegateForColumn(self.COL_HWEB, hweb_delegate)
-        self.tbl.setItemDelegateForColumn(self.COL_DOUBLE_WEB_OFFSET, double_web_offset_delegate)
+        for column in (self.COL_FS, self.COL_JX, self.COL_YBAR, self.COL_CMAX, self.COL_WCRIT, self.COL_WREQ):
+            self.tbl.setItemDelegateForColumn(column, DecimalDisplayDelegate(self.tbl))
 
-        lay.addWidget(self.tbl)
+        self.tbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        lay.addWidget(self.tbl, 1)
 
         btns = QHBoxLayout()
         self.btn_export = QPushButton("Exportar tabla (.jpg)")
         btns.addWidget(self.btn_export)
         btns.addStretch(1)
         lay.addLayout(btns)
+        tab_controls.extend((self.tbl, self.btn_export))
+        for previous, following in zip(tab_controls, tab_controls[1:]):
+            QWidget.setTabOrder(previous, following)
+        # The detailed longitudinal result remains available to export and
+        # diagnostic consumers, but no longer occupies space below the table.
+        self.lbl_longitudinal = QLabel("Verificación longitudinal incompleta: sin solución vigente.", self)
+        self.lbl_longitudinal.hide()
+        self.lbl_longitudinal.setWordWrap(True)
+        self.lbl_longitudinal.setTextFormat(Qt.PlainText)
 
         # Timer
         self._timer = QTimer(self)
@@ -451,6 +471,9 @@ class SectionCheckPanel(QWidget):
         self.cmb_espesor_piso.currentTextChanged.connect(self._on_piso_changed)
         self.chk_chapon.toggled.connect(self._on_chapon_changed)
         self.n_chapon_length.valueChanged.connect(self._on_chapon_changed)
+        for spin in (self.n_min, self.n_bastidor_lateral_altura, self.n_piso_width, self.n_chapon_length):
+            spin.inputEdited.connect(self._schedule_recompute)
+            spin.inputEdited.connect(self._emit_inertia_inputs_changed)
         self.cmb_espesor_chapon.currentTextChanged.connect(self._on_chapon_changed)
         self.chk_frame_reinforcement.toggled.connect(self._on_frame_reinforcement_changed)
         self.cmb_frame_reinforcement_thickness.currentTextChanged.connect(self._on_frame_reinforcement_changed)
@@ -494,13 +517,19 @@ class SectionCheckPanel(QWidget):
 
     def _on_input_editor_closed(self, *_args) -> None:
         if self._pending_recompute_after_edit:
-            QTimer.singleShot(0, self._flush_pending_recompute_after_edit)
+            QTimer.singleShot(0, self, self._flush_pending_recompute_after_edit)
+
+    def _input_cell_edited(self):
+        self._schedule_recompute()
+        with QSignalBlocker(self.tbl):
+            self._clear_out_cells(self.tbl.currentRow())
+        self._emit_inertia_inputs_changed()
 
     def _flush_pending_recompute_after_edit(self) -> None:
         if not self._pending_recompute_after_edit:
             return
         if self._is_user_editing_input_cell():
-            QTimer.singleShot(50, self._flush_pending_recompute_after_edit)
+            QTimer.singleShot(50, self, self._flush_pending_recompute_after_edit)
             return
         self._pending_recompute_after_edit = False
         self.refresh_results_from_context()
@@ -508,11 +537,9 @@ class SectionCheckPanel(QWidget):
     def _apply_row_editable_flags(self, row: int) -> None:
         was_blocked = self.tbl.blockSignals(True)
         try:
-            _set_item_editable(self.tbl, row, self.COL_SEC, False)
             _set_item_editable(self.tbl, row, self.COL_X, True)
             _set_item_editable(self.tbl, row, self.COL_HWEB, True)
-            _set_item_editable(self.tbl, row, self.COL_DOUBLE_WEB, False)
-            _set_item_editable(self.tbl, row, self.COL_DOUBLE_WEB_OFFSET, self._row_double_web_enabled(row))
+            _set_item_editable(self.tbl, row, self.COL_WEB_COUNT, False)
             _set_item_editable(self.tbl, row, self.COL_FS, False)
             _set_item_editable(self.tbl, row, self.COL_M, False)
             for c in [self.COL_JX, self.COL_YBAR, self.COL_CMAX, self.COL_WCRIT, self.COL_WREQ, self.COL_SIGMAX]:
@@ -542,7 +569,8 @@ class SectionCheckPanel(QWidget):
         self.cmb_espesor_piso.blockSignals(True)
         self.cmb_espesor_piso.clear()
         for label, value_mm in PISO_ESPESOR_OPTIONS_MM:
-            self.cmb_espesor_piso.addItem(label, float(value_mm))
+            commercial = label.split(" - ")[0] + " - " if " - " in label else ""
+            self.cmb_espesor_piso.addItem(f"{commercial}{fixed_text(value_mm)} mm", float(value_mm))
         idx = self.cmb_espesor_piso.findData(float(default))
         if idx >= 0:
             self.cmb_espesor_piso.setCurrentIndex(idx)
@@ -552,7 +580,8 @@ class SectionCheckPanel(QWidget):
         self.cmb_espesor_chapon.blockSignals(True)
         self.cmb_espesor_chapon.clear()
         for label, value_mm in CHAPON_ESPESOR_OPTIONS_MM:
-            self.cmb_espesor_chapon.addItem(label, float(value_mm))
+            commercial = label.split(" - ")[0] + " - " if " - " in label else ""
+            self.cmb_espesor_chapon.addItem(f"{commercial}{fixed_text(value_mm)} mm", float(value_mm))
         idx = self.cmb_espesor_chapon.findData(float(default))
         if idx >= 0:
             self.cmb_espesor_chapon.setCurrentIndex(idx)
@@ -594,28 +623,16 @@ class SectionCheckPanel(QWidget):
             return self._current_thickness_in(self._tweb_widgets[row])
         return _get_text(self.tbl, row, self.COL_TWEB)
 
-    def _row_double_web_enabled(self, row: int) -> bool:
-        if 0 <= row < len(self._double_web_widgets):
-            return bool(self._double_web_widgets[row].isChecked())
-        return False
+    def _row_web_count(self, row: int) -> int:
+        return self._web_count_widgets[row].value() if 0 <= row < len(self._web_count_widgets) else 1
 
-    def _row_double_web_offset_mm(self, row: int) -> Optional[float]:
-        if not self._row_double_web_enabled(row):
-            return None
-        return _try_float(_get_text(self.tbl, row, self.COL_DOUBLE_WEB_OFFSET))
-
-    def _double_web_payload_for_row(self, row: int) -> dict[str, Any]:
-        enabled = self._row_double_web_enabled(row)
-        offset = self._row_double_web_offset_mm(row) if enabled else None
-        label = "Doble" if enabled else "Simple"
+    def _web_payload_for_row(self, row: int) -> dict[str, Any]:
+        count = self._row_web_count(row)
+        label = f"{count} alma" + ("s" if count > 1 else "")
         if self._include_frame_reinforcement_in_geometry():
-            label = f"{label} + refuerzo de bastidor"
-        return {
-            "double_web_enabled": enabled,
-            "double_web_inner_face_offset_mm": offset,
-            "double_web_clear_gap_mm": None if offset is None else 2.0 * float(offset),
-            "web_configuration_label": label,
-        }
+            label += " + refuerzo de bastidor"
+        return {"web_count": count, "web_clear_gap_mm": WEB_CLEAR_GAP_MM if count > 1 else None,
+                "web_configuration_label": label}
 
     def _frame_reinforcement_payload(self) -> dict[str, Any]:
         enabled = self._include_frame_reinforcement_in_geometry()
@@ -626,11 +643,7 @@ class SectionCheckPanel(QWidget):
             "frame_reinforcement_thickness_mm": self._current_frame_reinforcement_thickness_mm() if enabled else None,
         }
 
-    def _sync_double_web_row_controls(self, row: int) -> None:
-        self._apply_row_editable_flags(row)
-
-    def _on_double_web_row_changed(self, row: int) -> None:
-        self._sync_double_web_row_controls(row)
+    def _on_web_count_changed(self, row: int) -> None:
         if row == self.tbl.currentRow():
             self._repaint_preview_from_selection()
         self._schedule_recompute()
@@ -650,10 +663,11 @@ class SectionCheckPanel(QWidget):
         ids = self.mat_db.ids()
         for mat_id in ids:
             mat = self.mat_db.get(mat_id)
-            sigma = "-" if mat is None else _fmt2(mat.sigma_adm_kgcm2)
+            sigma = "-" if mat is None else ceil_text(mat.sigma_adm_kgcm2)
             label = f"{mat_id} - {sigma}"
-            self.cmb_mat_top.addItem(label, mat_id)
-            self.cmb_mat_bot.addItem(label, mat_id)
+            flange_label = "F36 - fluencia por pieza" if mat_id == "F36" else label
+            self.cmb_mat_top.addItem(flange_label, mat_id)
+            self.cmb_mat_bot.addItem(flange_label, mat_id)
             self.cmb_mat_web.addItem(label, mat_id)
             self.cmb_mat_piso.addItem(label, mat_id)
 
@@ -681,24 +695,117 @@ class SectionCheckPanel(QWidget):
         return float(m.sigma_adm_kgcm2)
 
     def _update_sigma_labels(self):
-        sigma_top = self._mat_sigma(self._current_material_id(self.cmb_mat_top))
-        sigma_bot = self._mat_sigma(self._current_material_id(self.cmb_mat_bot))
-        sigma_web = self._mat_sigma(self._current_material_id(self.cmb_mat_web))
-        sigma_piso = self._mat_sigma(self._current_material_id(self.cmb_mat_piso))
-        self.cmb_mat_top.setToolTip("-" if sigma_top is None else f"σ_adm = {_fmt2(sigma_top)} kg/cm²")
-        self.cmb_mat_bot.setToolTip("-" if sigma_bot is None else f"σ_adm = {_fmt2(sigma_bot)} kg/cm²")
-        self.cmb_mat_web.setToolTip("-" if sigma_web is None else f"σ_adm = {_fmt2(sigma_web)} kg/cm²")
-        self.cmb_mat_piso.setToolTip("-" if sigma_piso is None else f"σ_adm = {_fmt2(sigma_piso)} kg/cm²")
+        # Display only identity and unreduced yield. Item data remains the saved ID.
+        web_thicknesses = tuple(_in_to_mm(_parse_frac_in(self._current_tweb_in(r)))
+            for r in range(self.tbl.rowCount())
+            if _try_float(_get_text(self.tbl, r, self.COL_X)) is not None
+            and (_try_float(_get_text(self.tbl, r, self.COL_HWEB)) or 0) > 0)
+        for combo, piece, thicknesses, width in (
+            (self.cmb_mat_top, "base_ala_sup", (_in_to_mm(_parse_frac_in(self._current_thickness_in(self.cmb_t_top))),), 127.0),
+            (self.cmb_mat_bot, "base_ala_inf", (_in_to_mm(_parse_frac_in(self._current_thickness_in(self.cmb_t_bot))),), 127.0),
+            (self.cmb_mat_web, "base_alma", web_thicknesses, None),
+            (self.cmb_mat_piso, "piso", (self._current_piso_thickness_mm(),), None),
+        ):
+            with QSignalBlocker(combo):
+                for index in range(combo.count()):
+                    identity = combo.itemData(index)
+                    material = self.mat_db.get(identity) if self.mat_db and identity else None
+                    if material is None:
+                        continue
+                    checks = [resolve_applicability(material, piece, t, width_mm=width) for t in thicknesses]
+                    values = {c.effective_fy_kgcm2 if c.effective_fy_kgcm2 is not None
+                              else material.sigma_adm_kgcm2 for c in checks}
+                    if not values:
+                        values = {material.sigma_adm_kgcm2}
+                    fy = (f"{ceil_text(next(iter(values)) / MPA_TO_KGCM2)} MPa" if len(values) == 1
+                          else "según espesor")
+                    combo.setItemText(index, f"{identity} · fy {fy}")
+            # Label refresh is not a material change; still update its width.
+            combo.setMinimumWidth(combo.fontMetrics().horizontalAdvance(combo.currentText()) + 48)
+            combo.view().setMinimumWidth(max((combo.fontMetrics().horizontalAdvance(combo.itemText(i))
+                                              for i in range(combo.count())), default=0) + 48)
+            combo.view().setTextElideMode(Qt.ElideNone)
+            combo.setToolTip(combo.currentText())
 
     # -------- API ----------
+    @staticmethod
+    def _numeric_demand(provider, x_mm: Optional[float], name: str) -> Optional[float]:
+        """Read a current numeric demand; display text is never a fallback.
+
+        Providers supply M in kgf*cm and V in kgf. None means unavailable;
+        invalid/nonfinite results are errors, not zero or missing demand.
+        """
+        if provider is None or x_mm is None:
+            return None
+        try:
+            value = provider(float(x_mm))
+            if value is None:
+                return None
+            value = float(value)
+            if not math.isfinite(value):
+                raise ValueError("valor no finito")
+            return value
+        except Exception as exc:
+            raise ValueError(f"{name} inválido en x={ceil_text(x_mm)} mm: {exc}") from exc
+
     def set_moment_provider(self, fn: Optional[Callable[[float], float]]):
         self._moment_provider = fn
+        self._longitudinal_pending = False
+        # An arbitrary provider alone does not describe mechanical intervals.
+        self._longitudinal_context = None
         for r in range(self.tbl.rowCount()):
             self._auto_fill_M_for_row(r)
         self._schedule_recompute()
 
     def set_shear_provider(self, fn: Optional[Callable[[float], float]]):
         self._shear_provider = fn
+
+    def set_longitudinal_context(self, diagram, *, domain_mm):
+        """Explicit solved diagram and structural domain, never the plot range."""
+        self._longitudinal_context = (diagram, tuple(domain_mm))
+        self._longitudinal_result = None
+        self._longitudinal_pending = False
+
+    def set_longitudinal_pending(self):
+        """Withdraw the solved context until the current mechanical input is solved."""
+        self._longitudinal_context = None
+        self._longitudinal_result = None
+        self._longitudinal_pending = True
+        self.lbl_longitudinal.setText("Flexión longitudinal: pendiente de cálculo; sin resultado vigente.")
+
+    def longitudinal_result(self):
+        """Current result; no stale result while input edits await validation."""
+        return self._longitudinal_result
+
+    def _update_longitudinal_result(self):
+        if self._longitudinal_pending:
+            self.set_longitudinal_pending()
+            return
+        required = float(self.n_min.value())
+        errors = self.numeric_input_errors()
+        context = self._longitudinal_context
+        # F09 row diagnostics are retained by the snapshot. Global input errors
+        # invalidate every section; a bad row must not hide another valid point
+        # failure, nor authorize interpolation through that omitted row.
+        global_errors = [error for error in errors if not error.startswith("Fila ")]
+        if context is None or self._moment_provider is None or global_errors:
+            domain = context[1] if context else None
+            result = LongitudinalResult(domain, required, diagnostics=tuple(errors) or ("Sin diagrama vigente con dominio estructural.",))
+        else:
+            diagram, domain = context
+            profile = self.section_profile_snapshot()
+            ids, admissibles = self._flex_materials()
+            key = (profile, profile.source_stations, diagram_signature(diagram), domain,
+                   tuple(sorted(ids.items())), tuple(sorted(admissibles.items())), required,
+                   tuple(sorted(self._material_records().items())))
+            if self._longitudinal_cache is not None and self._longitudinal_cache[0] == key:
+                result = self._longitudinal_cache[1]
+            else:
+                result = evaluate_longitudinal(profile, diagram, domain, ids, admissibles, required,
+                                               material_records=self._material_records())
+                self._longitudinal_cache = (key, result)
+        self._longitudinal_result = result
+        self.lbl_longitudinal.setText("\n".join(summary_lines(result.to_dict(), fmt=ceil_text, fs_fmt=fixed_text)))
 
     def refresh_results_from_context(self) -> None:
         if self._is_user_editing_input_cell():
@@ -712,6 +819,26 @@ class SectionCheckPanel(QWidget):
     def set_deflection_context(self, result: Optional[Any], *, i_source: str = ""):
         if result is None:
             self._deflection_context = None
+            return
+        if isinstance(result, DeflectionUnavailable):
+            self._deflection_context = result.context()
+            return
+        if isinstance(result, VariableEIResult):
+            import numpy as np
+            index = int(np.argmin(result.elastic.v_mm))
+            self._deflection_context = {
+                "kind": "elastic_variable_ei", "i_source": i_source,
+                "vmin_mm": float(result.elastic.v_mm[index]),
+                "x_vmin_mm": float(result.elastic.x_mm[index]),
+                "vmax_abs_mm": float(np.max(np.abs(result.elastic.v_mm))),
+                "compatibility_residual_mm": result.compatibility_residual_mm,
+                "converged": result.converged, "assumptions": result.assumptions,
+                "units": result.units,
+                "negative_reactions": any(v < 0 for v in result.reactions.reacciones.values()),
+                "diagnostics": [f"{d.stage}: {d.refinements} refinamientos, {d.evaluations} evaluaciones; "
+                                f"diferencias estimadas {d.estimated_errors} {d.error_units}"
+                                for d in result.diagnostics],
+            }
             return
         self._deflection_context = {
             "vmin_mm": float(result.vmin_mm),
@@ -733,6 +860,8 @@ class SectionCheckPanel(QWidget):
         return
 
     def clear_results_only(self, *, clear_moments_if_no_provider: bool = False):
+        self._longitudinal_result = None
+        self.lbl_longitudinal.setText("Verificación longitudinal incompleta: resultado pendiente de actualización.")
         self._ensure_table_edit_policy()
         self._row_flex_ok = {}
         self.tbl.blockSignals(True)
@@ -813,14 +942,7 @@ class SectionCheckPanel(QWidget):
         return bool(self.chk_chapon.isChecked()) and bool(self._chapon_context_missing_fields())
 
     def _include_chapon_in_geometry(self, station_mm: Optional[float]) -> bool:
-        if not bool(self.chk_chapon.isChecked()):
-            return False
-        if station_mm is None:
-            return False
-        chapon_end = self._chapon_end_mm()
-        if chapon_end is None:
-            return False
-        return 0.0 <= float(station_mm) <= float(chapon_end)
+        return self.section_geometry_snapshot().includes_chapon_at(station_mm)
 
     def _on_chapon_changed(self, *_args) -> None:
         self._update_chapon_controls()
@@ -869,98 +991,28 @@ class SectionCheckPanel(QWidget):
     def _material_sigma_by_id(self, mat_id: str) -> Optional[float]:
         return self._mat_sigma(str(mat_id or "").strip())
 
+    def _flex_materials(self):
+        ids = {name: self._current_material_id(combo) for name, combo in (
+            ("top", self.cmb_mat_top), ("bot", self.cmb_mat_bot),
+            ("web", self.cmb_mat_web), ("piso", self.cmb_mat_piso))}
+        admissibles = {key: self._material_sigma_by_id(key)
+                       for key in {*ids.values(), CHAPON_MATERIAL_ID}}
+        return ids, admissibles
+
+    def _material_records(self):
+        return self.mat_db.by_id if self.mat_db is not None else {}
+
     def _component_material_for_rect(self, rect_label: str) -> tuple[str, str]:
-        label = str(rect_label or "")
-        if label.startswith("bastidor"):
-            return "Bastidor lateral", CHAPON_MATERIAL_ID
-        if label.startswith("piso"):
-            return "Piso", self._current_material_id(self.cmb_mat_piso)
-        if label.startswith("chapon"):
-            return "Chapón", CHAPON_MATERIAL_ID
-        if label.endswith("ala_sup"):
-            return "Viga principal - ala superior", self._current_material_id(self.cmb_mat_top)
-        if label.endswith("ala_inf"):
-            return "Viga principal - ala inferior", self._current_material_id(self.cmb_mat_bot)
-        if label.endswith("alma") or "_alma" in label:
-            return "Viga principal - alma", self._current_material_id(self.cmb_mat_web)
-        return "Viga principal", self._current_material_id(self.cmb_mat_web)
+        return component_material_for_rect(rect_label, self._flex_materials()[0])
 
     def _base_component_rects(self, sec: ISection) -> list[SectionRect]:
-        b = float(sec.b_f_mm)
-        tw = float(sec.t_web_mm)
-        return [
-            SectionRect(0.0, 0.0, b, sec.t_bot_mm, "base_ala_inf"),
-            SectionRect(b / 2.0 - tw / 2.0, sec.t_bot_mm, tw, sec.h_web_mm, "base_alma"),
-            SectionRect(0.0, sec.t_bot_mm + sec.h_web_mm, b, sec.t_top_mm, "base_ala_sup"),
-        ]
+        return base_component_rects(sec)
 
-    def _component_flex_checks(
-        self,
-        sec: ISection | CompositeSection,
-        M_kgcm: Optional[float],
-    ) -> list[dict[str, Any]]:
-        if M_kgcm is None:
-            return []
-        no_flex_demand = _is_no_flex_demand(M_kgcm)
-
-        props = sec.props_mm()
-        ybar_global_mm = float(props.get("ybar_global_mm", props.get("ybar_mm", 0.0)))
-        y_min_mm = float(props.get("y_min_mm", 0.0))
-        ix_total_cm4 = (
-            float(props["Ix_mm4"])
-            * float(self._calculation_n_beams(sec))
-            / (10.0 ** 4)
-        )
-        if ix_total_cm4 <= 0.0:
-            return []
-
-        rects = list(sec.rects) if isinstance(sec, CompositeSection) else self._base_component_rects(sec)
-        groups: dict[tuple[str, str], dict[str, Any]] = {}
-        for rect in rects:
-            component, material_id = self._component_material_for_rect(rect.label)
-            key = (component, material_id)
-            item = groups.setdefault(
-                key,
-                {
-                    "component": component,
-                    "material": material_id,
-                    "y_inf_mm": float(rect.y0_mm),
-                    "y_sup_mm": float(rect.y1_mm),
-                },
-            )
-            item["y_inf_mm"] = min(float(item["y_inf_mm"]), float(rect.y0_mm))
-            item["y_sup_mm"] = max(float(item["y_sup_mm"]), float(rect.y1_mm))
-
-        checks: list[dict[str, Any]] = []
-        for item in groups.values():
-            y_inf = float(item["y_inf_mm"])
-            y_sup = float(item["y_sup_mm"])
-            c_mm = max(abs(y_inf - ybar_global_mm), abs(y_sup - ybar_global_mm))
-            c_cm = c_mm / 10.0
-            sigma_calc = 0.0 if no_flex_demand else abs(float(M_kgcm)) * c_cm / max(ix_total_cm4, 1e-12)
-            sigma_adm = self._material_sigma_by_id(str(item["material"]))
-            fs = math.inf if no_flex_demand else (None if sigma_adm is None else float(sigma_adm) / max(sigma_calc, 1e-12))
-            checks.append(
-                {
-                    "component": item["component"],
-                    "material": item["material"],
-                    "y_inf_cm": (y_inf - y_min_mm) / 10.0,
-                    "y_sup_cm": (y_sup - y_min_mm) / 10.0,
-                    "cmax_cm": c_cm,
-                    "sigma_calc_kgcm2": sigma_calc,
-                    "sigma_adm_kgcm2": sigma_adm,
-                    "fs": fs,
-                    "wreq_cm3": 0.0 if no_flex_demand else (None if sigma_adm is None else abs(float(M_kgcm)) / max(float(sigma_adm), 1e-12)),
-                    "wdisp_cm3": ix_total_cm4 / max(c_cm, 1e-12),
-                    "no_flex_demand": no_flex_demand,
-                }
-            )
-
-        def _sort_key(row: dict[str, Any]) -> tuple[float, str]:
-            fs = row.get("fs")
-            return (float(fs) if fs is not None else float("inf"), str(row.get("component", "")))
-
-        return sorted(checks, key=_sort_key)
+    def _component_flex_checks(self, sec, M_kgcm) -> list[dict[str, Any]]:
+        ids, admissibles = self._flex_materials()
+        return component_flex_checks(sec, M_kgcm, n_beams=self.n_beams,
+                                     material_ids=ids, admissibles=admissibles,
+                                     material_records=self._material_records())
 
     def _governing_component_check(self, checks: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
         valid = [row for row in checks if row.get("fs") is not None and not row.get("no_flex_demand")]
@@ -993,14 +1045,12 @@ class SectionCheckPanel(QWidget):
         round_up_decimals: int,
         row_index: Optional[int] = None,
     ) -> dict[str, Any]:
-        double_web_enabled = self._row_double_web_enabled(row_index if row_index is not None else -1)
-        double_web_offset = self._row_double_web_offset_mm(row_index if row_index is not None else -1)
+        web_count = self._row_web_count(row_index if row_index is not None else -1)
         sec = self._make_section(
             hweb,
             tweb_in,
             station_mm=x_value,
-            double_web_enabled=double_web_enabled,
-            double_web_inner_face_offset_mm=double_web_offset,
+            web_count=web_count,
         )
         props = sec.props_mm()
         chapon_context_error = self._chapon_context_missing()
@@ -1009,6 +1059,12 @@ class SectionCheckPanel(QWidget):
 
         sigma_base_top_adm = self._mat_sigma(self._current_material_id(self.cmb_mat_top))
         sigma_base_bot_adm = self._mat_sigma(self._current_material_id(self.cmb_mat_bot))
+        component_checks = self._component_flex_checks(sec, m_value)
+        for check in component_checks:
+            if check["component"] == "Viga principal - ala superior":
+                sigma_base_top_adm = check["sigma_adm_kgcm2"]
+            elif check["component"] == "Viga principal - ala inferior":
+                sigma_base_bot_adm = check["sigma_adm_kgcm2"]
         sigma_piso_adm = self._mat_sigma(self._current_material_id(self.cmb_mat_piso))
         sigma_chapon_adm = self._mat_sigma(CHAPON_MATERIAL_ID)
         sigma_top_calc_adm = self._top_sigma_for_section(sec, sigma_base_top_adm, sigma_piso_adm)
@@ -1057,7 +1113,6 @@ class SectionCheckPanel(QWidget):
             fs_top = math.inf
             fs_bot = math.inf
 
-        component_checks = self._component_flex_checks(sec, m_value)
         missing_materials = self._missing_material_components(component_checks)
         material_error = bool(missing_materials)
         governing_component = self._governing_component_check(component_checks)
@@ -1072,13 +1127,6 @@ class SectionCheckPanel(QWidget):
             wdisp_final = wcrit_cm3
             governing_component = None
         elif chapon_context_error:
-            res = None
-            wreq_top = None
-            wreq_bot = None
-            fs_top = None
-            fs_bot = None
-            governing_component = None
-        elif material_error:
             res = None
             wreq_top = None
             wreq_bot = None
@@ -1107,6 +1155,10 @@ class SectionCheckPanel(QWidget):
             sigma_final = float(res.sigma_max_kgcm2)
         if fs_final is None and res is not None:
             fs_final = float(res.FS)
+        if sigma_final is None and m_value is not None:
+            sigma_final = max(sigma_top, sigma_bot)
+        if wdisp_final is None:
+            wdisp_final = wcrit_cm3
 
         return {
             "sec": sec,
@@ -1114,9 +1166,8 @@ class SectionCheckPanel(QWidget):
             "no_flex_demand": no_flex_demand,
             "chapon_context_error": chapon_context_error,
             "chapon_context_missing_fields": chapon_context_missing_fields,
-            "double_web_enabled": double_web_enabled,
-            "double_web_inner_face_offset_mm": double_web_offset,
-            "double_web_error": "",
+            "web_count": web_count,
+            "web_geometry_error": "",
             "sigma_top_calc_adm": sigma_top_calc_adm,
             "sigma_bot_calc_adm": sigma_bot_calc_adm,
             "sigma_base_top_adm": sigma_base_top_adm,
@@ -1124,6 +1175,7 @@ class SectionCheckPanel(QWidget):
             "sigma_piso_adm": sigma_piso_adm,
             "sigma_chapon_adm": sigma_chapon_adm,
             "component_checks": component_checks,
+            "assessment": assess_checks(component_checks, float(self.n_min.value())),
             "missing_materials": missing_materials,
             "material_error": material_error,
             "governing_component": governing_component,
@@ -1171,110 +1223,27 @@ class SectionCheckPanel(QWidget):
         )
 
     def _make_base_section(self, h_web_mm: float, t_web_in: float) -> ISection:
-        b_f_in = 5.0
-        t_top_in = _parse_frac_in(self._current_thickness_in(self.cmb_t_top))
-        t_bot_in = _parse_frac_in(self._current_thickness_in(self.cmb_t_bot))
-        return ISection(
-            b_f_mm=_in_to_mm(b_f_in),
-            t_top_mm=_in_to_mm(t_top_in),
-            t_bot_mm=_in_to_mm(t_bot_in),
-            h_web_mm=float(h_web_mm),
-            t_web_mm=_in_to_mm(float(t_web_in)),
-        )
+        return self.section_geometry_snapshot().make_base_section(h_web_mm, t_web_in)
 
     def _double_i_rects(
         self,
         sec: ISection,
         *,
-        double_web_enabled: bool = False,
-        double_web_inner_face_offset_mm: Optional[float] = None,
+        web_count: int = 1,
     ) -> list[SectionRect]:
-        left_x0 = VIGA_LEFT_FACE_EXTERIOR_MM
-        right_x0 = VIGA_RIGHT_FACE_INTERIOR_MM
-        left_web_center = 0.5 * (VIGA_LEFT_FACE_EXTERIOR_MM + VIGA_LEFT_FACE_INTERIOR_MM)
-        right_web_center = 0.5 * (VIGA_RIGHT_FACE_INTERIOR_MM + VIGA_RIGHT_FACE_EXTERIOR_MM)
-        left_webs = build_web_rects(
-            b_f_mm=sec.b_f_mm,
-            t_web_mm=sec.t_web_mm,
-            h_web_mm=sec.h_web_mm,
-            y0_mm=sec.t_bot_mm,
-            double_web_enabled=double_web_enabled,
-            double_web_inner_face_offset_mm=double_web_inner_face_offset_mm,
-            x_center_mm=left_web_center,
-            label_prefix="viga_izq_alma",
-        )
-        right_webs = build_web_rects(
-            b_f_mm=sec.b_f_mm,
-            t_web_mm=sec.t_web_mm,
-            h_web_mm=sec.h_web_mm,
-            y0_mm=sec.t_bot_mm,
-            double_web_enabled=double_web_enabled,
-            double_web_inner_face_offset_mm=double_web_inner_face_offset_mm,
-            x_center_mm=right_web_center,
-            label_prefix="viga_der_alma",
-        )
-        return [
-            SectionRect(left_x0, 0.0, sec.b_f_mm, sec.t_bot_mm, "viga_izq_ala_inf"),
-            *left_webs,
-            SectionRect(left_x0, sec.t_bot_mm + sec.h_web_mm, sec.b_f_mm, sec.t_top_mm, "viga_izq_ala_sup"),
-            SectionRect(right_x0, 0.0, sec.b_f_mm, sec.t_bot_mm, "viga_der_ala_inf"),
-            *right_webs,
-            SectionRect(right_x0, sec.t_bot_mm + sec.h_web_mm, sec.b_f_mm, sec.t_top_mm, "viga_der_ala_sup"),
-        ]
+        return self.section_geometry_snapshot().double_i_rects(sec, web_count=web_count)
 
     def _frame_reinforcement_rects(self, top_y_mm: float) -> list[SectionRect]:
-        t = self._current_frame_reinforcement_thickness_mm()
-        frame_height = float(self.n_bastidor_lateral_altura.value())
-        # The C flanges already account for the material at both intersections.
-        h = frame_height - 2.0 * BASTIDOR_LATERAL_ESPESOR_MM
-        y0 = float(top_y_mm) - frame_height + BASTIDOR_LATERAL_ESPESOR_MM
-        x_left = -BASTIDOR_LATERAL_DISTANCIA_MM + FRAME_REINFORCEMENT_OFFSET_FROM_BASTIDOR_MM
-        x_right = BASTIDOR_LATERAL_DISTANCIA_MM - FRAME_REINFORCEMENT_OFFSET_FROM_BASTIDOR_MM
-        return [
-            SectionRect(x_left - t / 2.0, y0, t, h, "bastidor_izq_refuerzo"),
-            SectionRect(x_right - t / 2.0, y0, t, h, "bastidor_der_refuerzo"),
-        ]
+        return self.section_geometry_snapshot().frame_reinforcement_rects(top_y_mm)
 
     def _bastidor_lateral_rects(self, top_y_mm: float) -> list[SectionRect]:
-        h = float(self.n_bastidor_lateral_altura.value())
-        t = BASTIDOR_LATERAL_ESPESOR_MM
-        ala = BASTIDOR_LATERAL_ALA_MM
-        y0 = float(top_y_mm) - h
-        x_left = -BASTIDOR_LATERAL_DISTANCIA_MM
-        x_right = BASTIDOR_LATERAL_DISTANCIA_MM
-        return [
-            SectionRect(x_left - t / 2.0, y0, t, h, "bastidor_izq_alma"),
-            SectionRect(x_left + t / 2.0, y0, ala, t, "bastidor_izq_ala_inf"),
-            SectionRect(x_left + t / 2.0, top_y_mm - t, ala, t, "bastidor_izq_ala_sup"),
-            SectionRect(x_right - t / 2.0, y0, t, h, "bastidor_der_alma"),
-            SectionRect(x_right - t / 2.0 - ala, y0, ala, t, "bastidor_der_ala_inf"),
-            SectionRect(x_right - t / 2.0 - ala, top_y_mm - t, ala, t, "bastidor_der_ala_sup"),
-        ]
+        return self.section_geometry_snapshot().bastidor_lateral_rects(top_y_mm)
 
     def _piso_rects(self, top_y_mm: float) -> list[SectionRect]:
-        thickness = self._current_piso_thickness_mm()
-        width = self._current_piso_width_mm()
-        return [
-            SectionRect(
-                -width / 2.0,
-                float(top_y_mm),
-                width,
-                thickness,
-                "piso",
-            )
-        ]
+        return self.section_geometry_snapshot().piso_rects(top_y_mm)
 
     def _chapon_rects(self, bottom_y_mm: float) -> list[SectionRect]:
-        thickness = self._current_chapon_thickness_mm()
-        return [
-            SectionRect(
-                -CHAPON_ANCHO_MM / 2.0,
-                float(bottom_y_mm) - thickness,
-                CHAPON_ANCHO_MM,
-                thickness,
-                "chapon",
-            )
-        ]
+        return self.section_geometry_snapshot().chapon_rects(bottom_y_mm)
 
     def _make_section(
         self,
@@ -1282,48 +1251,13 @@ class SectionCheckPanel(QWidget):
         t_web_in: float,
         *,
         station_mm: Optional[float] = None,
-        double_web_enabled: bool = False,
-        double_web_inner_face_offset_mm: Optional[float] = None,
+        web_count: int = 1,
     ) -> ISection | CompositeSection:
-        base = self._make_base_section(h_web_mm, t_web_in)
-        include_bastidor = self._include_bastidor_lateral_in_geometry()
-        include_piso = self._include_piso_in_geometry()
-        include_chapon = self._include_chapon_in_geometry(station_mm)
-        include_frame_reinforcement = self._include_frame_reinforcement_in_geometry()
-        if not include_bastidor and not include_piso and not include_chapon and not double_web_enabled and not include_frame_reinforcement:
-            return base
-
-        rects = self._double_i_rects(
-            base,
-            double_web_enabled=double_web_enabled,
-            double_web_inner_face_offset_mm=double_web_inner_face_offset_mm,
-        )
-        chapon_end = self._chapon_end_mm()
-        if include_frame_reinforcement:
-            rects.extend(self._frame_reinforcement_rects(base.H_mm))
-        if include_chapon:
-            rects.extend(self._chapon_rects(0.0))
-        if include_bastidor:
-            rects.extend(self._bastidor_lateral_rects(base.H_mm))
-        if include_piso:
-            rects.extend(self._piso_rects(base.H_mm))
-        return CompositeSection(
-            base_section=base,
-            rects=tuple(rects),
-            includes_bastidor_lateral=include_bastidor,
-            bastidor_lateral_height_mm=float(self.n_bastidor_lateral_altura.value()) if include_bastidor else 0.0,
-            includes_piso=include_piso,
-            piso_thickness_mm=self._current_piso_thickness_mm() if include_piso else 0.0,
-            piso_width_mm=self._current_piso_width_mm() if include_piso else 0.0,
-            includes_chapon=include_chapon,
-            chapon_thickness_mm=self._current_chapon_thickness_mm() if include_chapon else 0.0,
-            chapon_width_mm=CHAPON_ANCHO_MM if include_chapon else 0.0,
-            chapon_start_mm=0.0 if include_chapon else 0.0,
-            chapon_end_mm=float(chapon_end) if include_chapon and chapon_end is not None else 0.0,
-        )
+        return self.section_geometry_snapshot().make_section(h_web_mm, t_web_in, station_mm=station_mm,
+            web_count=web_count)
 
     def _calculation_n_beams(self, sec: ISection | CompositeSection) -> int:
-        return 1 if isinstance(sec, CompositeSection) else int(self.n_beams)
+        return self.section_geometry_snapshot().calculation_n_beams(sec)
 
     @staticmethod
     def _clear_section_preview_artists(ax) -> None:
@@ -1334,6 +1268,7 @@ class SectionCheckPanel(QWidget):
         p = sec.props_mm()
 
         self._clear_section_preview_artists(ax)
+        section_axes(ax)
         if isinstance(sec, CompositeSection):
             rects = list(sec.rects)
             for rect in rects:
@@ -1360,7 +1295,7 @@ class SectionCheckPanel(QWidget):
             y_min = float(p.get("y_min_mm", min(r.y0_mm for r in rects)))
             y_max = float(p.get("y_max_mm", max(r.y0_mm + r.h_mm for r in rects)))
             H = y_max - y_min
-            self._draw_dim_v_on(ax, y_min, y_max, x_min - 0.08 * (x_max - x_min), x_min, _fmt_int(H), color="blue")
+            self._draw_dim_v_on(ax, y_min, y_max, x_min - 0.08 * (x_max - x_min), x_min, _fmt_dimension(H), color="blue")
             home_xlim = (x_min - 0.16 * (x_max - x_min), x_max + 0.08 * (x_max - x_min))
             home_ylim = (y_min - 0.25 * max(H, 1.0), y_max + 0.25 * max(H, 1.0))
         else:
@@ -1377,11 +1312,11 @@ class SectionCheckPanel(QWidget):
 
             x_obj_L = 0.0
             x_dim_H = -0.35 * b
-            self._draw_dim_v_on(ax, 0.0, H, x_dim_H, x_obj_L, _fmt_int(H), color="blue")
+            self._draw_dim_v_on(ax, 0.0, H, x_dim_H, x_obj_L, _fmt_dimension(H), color="blue")
 
             x_obj_R = b
             x_dim_h = b + 0.22 * b
-            self._draw_dim_v_on(ax, t_bot, t_bot + h, x_dim_h, x_obj_R, _fmt_int(h), color="blue")
+            self._draw_dim_v_on(ax, t_bot, t_bot + h, x_dim_h, x_obj_R, _fmt_dimension(h), color="blue")
 
             xpad = 0.95 * b
             ypad_top = 0.35 * max(H, 1.0)
@@ -1523,15 +1458,14 @@ class SectionCheckPanel(QWidget):
                 h_web_override_mm,
                 t_web_in,
                 station_mm=station_mm,
-                double_web_enabled=self._row_double_web_enabled(r),
-                double_web_inner_face_offset_mm=self._row_double_web_offset_mm(r),
+                web_count=self._row_web_count(r),
             )
-        except DoubleWebGeometryError:
-            signature = ("error", "double_web")
+        except WebGeometryError:
+            signature = ("error", "web_geometry")
             if signature == self._last_preview_signature:
                 return
             self._clear_section_preview_artists(self.ax)
-            self.ax.text(0.5, 0.5, "ERR DOBLE ALMA", ha="center", va="center", transform=self.ax.transAxes)
+            self.ax.text(0.5, 0.5, "ERR ALMA", ha="center", va="center", transform=self.ax.transAxes)
             self.ax.axis("off")
         else:
             signature = self._section_preview_signature(sec)
@@ -1561,6 +1495,12 @@ class SectionCheckPanel(QWidget):
         )
 
     def _repaint_preview_from_selection(self):
+        if self.numeric_input_errors():
+            self.ax.clear()
+            self.ax.text(0.5, 0.5, "Entrada numérica inválida", ha="center", va="center", transform=self.ax.transAxes)
+            self.ax.axis("off")
+            self.canvas.draw_idle()
+            return
         r = self.tbl.currentRow()
         if r < 0:
             return
@@ -1588,27 +1528,29 @@ class SectionCheckPanel(QWidget):
         r, c = it.row(), it.column()
         if c == self.COL_X:
             self._auto_fill_M_for_row(r)
-        if c in (self.COL_X, self.COL_HWEB, self.COL_DOUBLE_WEB_OFFSET) and r == self.tbl.currentRow():
+        if c in (self.COL_X, self.COL_HWEB) and r == self.tbl.currentRow():
             self._repaint_preview_from_selection()
-        if c in (self.COL_X, self.COL_HWEB, self.COL_DOUBLE_WEB_OFFSET):
+        if c in (self.COL_X, self.COL_HWEB):
             self._emit_inertia_inputs_changed()
 
     def _auto_fill_M_for_row(self, r: int):
         x = _try_float(_get_text(self.tbl, r, self.COL_X))
         self.tbl.blockSignals(True)
-        if self._moment_provider is None or x is None:
+        error = ""
+        try:
+            M_kgcm = self._numeric_demand(self._moment_provider, x, "Momento")
+        except ValueError as exc:
+            error = str(exc)
             _set_item(self.tbl, r, self.COL_M, "")
         else:
-            try:
-                M_kgcm = float(self._moment_provider(float(x)))
-            except Exception:
-                _set_item(self.tbl, r, self.COL_M, "")
-            else:
-                _set_item(self.tbl, r, self.COL_M, _fmt2(M_kgcm))
+            _set_item(self.tbl, r, self.COL_M, "" if M_kgcm is None else numeric_text(M_kgcm))
+        self.tbl.item(r, self.COL_M).setToolTip(error)
         _set_item_editable(self.tbl, r, self.COL_M, False)
         self.tbl.blockSignals(False)
 
     def _schedule_recompute(self, *args):
+        self._longitudinal_result = None
+        self.lbl_longitudinal.setText("Verificación longitudinal incompleta: entradas pendientes de validar.")
         if self._is_user_editing_input_cell():
             self._pending_recompute_after_edit = True
             self._timer.stop()
@@ -1619,15 +1561,13 @@ class SectionCheckPanel(QWidget):
         editing_input = self._is_user_editing_input_cell()
         editing_row = self.tbl.currentRow() if editing_input else -1
         editing_col = self.tbl.currentColumn() if editing_input else -1
-        col_input = QBrush(QColor(TABLE_INPUT_BG))
-        col_readonly = QBrush(QColor(TABLE_READONLY_BG))
-        col_ok = QBrush(QColor(TABLE_OK_BG))
-        col_bad = QBrush(QColor(TABLE_ERROR_BG))
-        fg = QBrush(QColor(TABLE_TEXT_COLOR))
+        col_input = QBrush(QColor(table_color(TABLE_INPUT_BG)))
+        col_readonly = QBrush(QColor(table_color(TABLE_READONLY_BG)))
+        col_ok = QBrush(QColor(table_color(TABLE_OK_BG)))
+        col_bad = QBrush(QColor(table_color(TABLE_ERROR_BG)))
+        fg = QBrush(QColor(table_color(TABLE_TEXT_COLOR)))
         result_brush = col_readonly if ok is None else (col_ok if ok else col_bad)
         editable_cols = {self.COL_X, self.COL_HWEB}
-        if self._row_double_web_enabled(r):
-            editable_cols.add(self.COL_DOUBLE_WEB_OFFSET)
         computed_cols = {
             self.COL_FS,
             self.COL_JX,
@@ -1648,7 +1588,7 @@ class SectionCheckPanel(QWidget):
                 continue
             if c in editable_cols:
                 bg = col_input
-            elif c in computed_cols:
+            elif c == self.COL_FS or (ok is True and c in computed_cols):
                 bg = result_brush
             else:
                 bg = col_readonly
@@ -1659,7 +1599,7 @@ class SectionCheckPanel(QWidget):
             w = self.tbl.cellWidget(r, self.COL_TWEB)
             if w is not None:
                 w.setStyleSheet(combo_cell_style(TABLE_INPUT_BG))
-            chk = self.tbl.cellWidget(r, self.COL_DOUBLE_WEB)
+            chk = self.tbl.cellWidget(r, self.COL_WEB_COUNT)
             if chk is not None:
                 chk.setStyleSheet(combo_cell_style(TABLE_INPUT_BG))
         if r != editing_row:
@@ -1686,11 +1626,45 @@ class SectionCheckPanel(QWidget):
             return
         blocker = QSignalBlocker(self.tbl)
         try:
+            self._update_sigma_labels()
             self._recompute_all_rows()
+            self._update_longitudinal_result()
         finally:
             blocker.unblock()
 
+    def numeric_input_errors(self):
+        """Reject invalid active input; empty optional rows keep their contract."""
+        errors = []
+        fields = [("FS mínimo", self.n_min)]
+        for enabled, label, spin in (
+            (self.chk_bastidor_lateral.isChecked(), "Altura bastidor", self.n_bastidor_lateral_altura),
+            (self.chk_piso.isChecked(), "Ancho piso", self.n_piso_width),
+            (self.chk_chapon.isChecked(), "Largo chapón", self.n_chapon_length),
+        ):
+            if enabled:
+                fields.append((label, spin))
+        for label, spin in fields:
+            if spin.input_value() is None:
+                errors.append(f"{label}: {number_input_help(spin.input_decimals)}")
+        for row in range(self.tbl.rowCount()):
+            columns = [self.COL_X, self.COL_HWEB]
+            for column in columns:
+                if _get_text(self.tbl, row, column) and read_numeric_cell(self.tbl, row, column) is None:
+                    label = self.tbl.horizontalHeaderItem(column).text()
+                    delegate = self.tbl.itemDelegateForColumn(column)
+                    errors.append(f"Fila {row + 1}, {label}: {number_input_help(delegate.input_decimals)}")
+        return errors
+
     def _recompute_all_rows(self):
+        errors = self.numeric_input_errors()
+        if errors:
+            self._row_flex_ok = {}
+            for r in range(self.tbl.rowCount()):
+                self._clear_out_cells(r)
+                self._set_out_cell(r, self.COL_FS, "ERR ENTRADA")
+                self.tbl.item(r, self.COL_FS).setToolTip("\n".join(errors))
+                self._set_row_color(r, ok=False)
+            return
         nmin = float(self.n_min.value())
         self._row_flex_ok = {}
 
@@ -1698,7 +1672,8 @@ class SectionCheckPanel(QWidget):
             try:
                 hweb = _try_float(_get_text(self.tbl, r, self.COL_HWEB))
                 x_value = _try_float(_get_text(self.tbl, r, self.COL_X))
-                M = _try_float(_get_text(self.tbl, r, self.COL_M))
+                M = self._numeric_demand(self._moment_provider, x_value, "Momento")
+                self._set_out_cell(r, self.COL_M, "" if M is None else numeric_text(M))
                 tweb_in = _parse_frac_in(self._current_tweb_in(r))
 
                 if hweb is None or hweb <= 0 or M is None:
@@ -1724,58 +1699,40 @@ class SectionCheckPanel(QWidget):
                     self._set_row_color(r, ok=False)
                     continue
 
-                if row_result["missing_materials"] and not no_flex_demand:
-                    self._clear_out_cells(r)
-                    self._set_out_cell(r, self.COL_FS, "ERR MAT")
-                    self._row_flex_ok[r] = False
-                    self._set_row_color(r, ok=False)
-                    continue
-                if (row_result["sigma_top_calc_adm"] is None or row_result["sigma_bot_calc_adm"] is None) and not no_flex_demand:
-                    self._clear_out_cells(r)
-                    self._set_out_cell(r, self.COL_FS, "ERR MAT")
-                    self._row_flex_ok[r] = False
-                    self._set_row_color(r, ok=False)
-                    continue
-
                 res = row_result["res"]
                 fs_final = row_result["fs_final"]
                 sigma_final = row_result["sigma_final"]
                 wreq_final = row_result["wreq_final"]
                 wdisp_final = row_result["wdisp_final"]
-                if res is None or fs_final is None or sigma_final is None or wreq_final is None or wdisp_final is None:
+                if sigma_final is None or wdisp_final is None:
                     raise RuntimeError("No se pudo calcular la verificación de flexión.")
 
-                self._set_out_cell(r, self.COL_JX, _fmt2(res.Jx_cm4))
-                self._set_out_cell(r, self.COL_YBAR, _fmt2(res.ybar_cm))
-                self._set_out_cell(r, self.COL_CMAX, _fmt2(res.cmax_cm))
-                self._set_out_cell(r, self.COL_WCRIT, _fmt2(wdisp_final))
-                self._set_out_cell(r, self.COL_WREQ, _fmt2(wreq_final))
-                self._set_out_cell(r, self.COL_SIGMAX, _fmt2(sigma_final))
-                self._set_out_cell(r, self.COL_FS, FLEX_NO_DEMAND_TEXT if no_flex_demand else _fmt2(fs_final))
+                self._set_out_cell(r, self.COL_JX, numeric_text(res.Jx_cm4 if res else row_result["ix_total_cm4"]))
+                self._set_out_cell(r, self.COL_YBAR, numeric_text(res.ybar_cm if res else row_result["ybar_cm"]))
+                self._set_out_cell(r, self.COL_CMAX, numeric_text(res.cmax_cm if res else row_result["cmax_cm"]))
+                self._set_out_cell(r, self.COL_WCRIT, numeric_text(wdisp_final))
+                self._set_out_cell(r, self.COL_WREQ, numeric_text(wreq_final) if wreq_final is not None else "")
+                self._set_out_cell(r, self.COL_SIGMAX, numeric_text(sigma_final))
+                self._set_out_cell(r, self.COL_FS, FLEX_NO_DEMAND_TEXT if no_flex_demand else (numeric_text(fs_final) if fs_final is not None else ""))
+                assessment = row_result["assessment"]
+                if not assessment["complete"]:
+                    value_text = FLEX_NO_DEMAND_TEXT if no_flex_demand else (numeric_text(fs_final) if fs_final is not None else "FS no disponible")
+                    self._set_out_cell(r, self.COL_FS, value_text + " — " + assessment["status"])
 
-                governing_component = row_result["governing_component"]
-                if governing_component is not None:
-                    governing_tooltip = (
-                        f"Componente gobernante: {governing_component['component']} "
-                        f"({governing_component['material']}). "
-                        "Wdisp = I / |y_gob|; Wnec = |M| / σ_lim,gob."
-                    )
-                    self.tbl.item(r, self.COL_WCRIT).setToolTip(governing_tooltip)
-                    self.tbl.item(r, self.COL_WREQ).setToolTip(governing_tooltip)
-
-                row_ok = is_fs_compliant(fs_final, nmin)
+                row_ok = assessment["ok"]
                 self._row_flex_ok[r] = row_ok
                 self._set_row_color(r, ok=row_ok)
 
-            except DoubleWebGeometryError:
+            except WebGeometryError:
                 self._clear_out_cells(r)
-                self._set_out_cell(r, self.COL_FS, "ERR DOBLE ALMA")
+                self._set_out_cell(r, self.COL_FS, "ERR ALMA")
                 self._row_flex_ok[r] = False
                 self._set_row_color(r, ok=False)
             except Exception as e:
                 # ✅ una fila con error no mata toda la tabla
                 self._clear_out_cells(r)
                 self._set_out_cell(r, self.COL_FS, "ERR")
+                self.tbl.item(r, self.COL_FS).setToolTip(str(e))
                 self._row_flex_ok[r] = False
                 self._set_row_color(r, ok=False)
                 print(f"[SectionCheckPanel] Error en fila {r+1}: {e}")
@@ -1800,8 +1757,9 @@ class SectionCheckPanel(QWidget):
         tbl.scale(1.0, 1.5)
 
         for rr in range(len(data)):
-            color = (0.78, 1.0, 0.78) if row_ok[rr] else (1.0, 0.82, 0.82)
             for cc in range(len(headers)):
+                color = ((1.0, 0.82, 0.82) if row_ok[rr] is False and cc == self.COL_FS
+                         else ((0.78, 1.0, 0.78) if row_ok[rr] is True else (1.0, 1.0, 1.0)))
                 tbl[(rr + 1, cc)].set_facecolor(color)
 
         fig.tight_layout()
@@ -1830,8 +1788,9 @@ class SectionCheckPanel(QWidget):
             tbl.scale(1.0, 1.5)
 
             for rr in range(len(data)):
-                color = (0.78, 1.0, 0.78) if row_ok[rr] else (1.0, 0.82, 0.82)
                 for cc in range(len(headers)):
+                    color = ((1.0, 0.82, 0.82) if row_ok[rr] is False and cc == self.COL_FS
+                             else ((0.78, 1.0, 0.78) if row_ok[rr] is True else (1.0, 1.0, 1.0)))
                     tbl[(rr + 1, cc)].set_facecolor(color)
 
             fig.tight_layout()
@@ -1839,22 +1798,23 @@ class SectionCheckPanel(QWidget):
         except Exception as e:
             raise RuntimeError(f"No se pudo exportar tabla de sección a JPG: {e}")
 
-    def _collect_table_export_data(self) -> tuple[list[str], list[list[str]], list[bool]]:
+    def _collect_table_export_data(self) -> tuple[list[str], list[list[str]], list[Optional[bool]]]:
         headers = [self.tbl.horizontalHeaderItem(c).text() for c in range(self.tbl.columnCount())]
         data: list[list[str]] = []
-        row_ok: list[bool] = []
+        row_ok: list[Optional[bool]] = []
         for r in range(self.tbl.rowCount()):
             row = []
             for c in range(self.tbl.columnCount()):
                 if c == self.COL_TWEB:
                     row.append(self._tweb_widgets[r].currentText() if r < len(self._tweb_widgets) else _get_text(self.tbl, r, c))
-                elif c == self.COL_DOUBLE_WEB:
-                    row.append("Sí" if self._row_double_web_enabled(r) else "No")
+                elif c == self.COL_WEB_COUNT:
+                    row.append(str(self._row_web_count(r)))
                 else:
-                    row.append(_get_text(self.tbl, r, c))
+                    delegate = self.tbl.itemDelegateForColumn(c) or self.tbl.itemDelegate()
+                    row.append(delegate.displayText(_get_text(self.tbl, r, c), self.tbl.locale()))
             data.append(row)
 
-            row_ok.append(bool(self._row_flex_ok.get(r, False)))
+            row_ok.append(self._row_flex_ok.get(r))
 
         return headers, data, row_ok
 
@@ -1869,7 +1829,7 @@ class SectionCheckPanel(QWidget):
             x_value = _try_float(_get_text(self.tbl, r, self.COL_X))
             if hweb is None or hweb <= 0.0:
                 continue
-            M_value = _try_float(_get_text(self.tbl, r, self.COL_M))
+            M_value = self._numeric_demand(self._moment_provider, x_value, "Momento")
             try:
                 tweb_in = _parse_frac_in(self._current_tweb_in(r))
                 row_result = self._compute_section_row_result(
@@ -1880,18 +1840,18 @@ class SectionCheckPanel(QWidget):
                     round_up_decimals=4,
                     row_index=r,
                 )
-            except DoubleWebGeometryError as e:
-                double_web_payload = self._double_web_payload_for_row(r)
+            except WebGeometryError as e:
+                web_payload = self._web_payload_for_row(r)
                 frame_reinforcement_payload = self._frame_reinforcement_payload()
                 cards.append(
                     {
-                        "sec": _get_text(self.tbl, r, self.COL_SEC) or str(r + 1),
+                        "sec": str(r + 1),
                         "x_mm": _get_text(self.tbl, r, self.COL_X),
                         "h_web_mm": float(hweb),
                         "t_web_in": self._current_tweb_in(r),
                         "t_web_mm": _in_to_mm(float(tweb_in)),
                         "table_values": {
-                            "FS": "ERR DOBLE ALMA",
+                            "FS": "ERR ALMA",
                             "Jx_cm4": "",
                             "ybar_cm": "",
                             "cmax_cm": "",
@@ -1901,11 +1861,11 @@ class SectionCheckPanel(QWidget):
                             "Wreq_cm3": "",
                             "sigma_max_kgcm2": "",
                         },
-                        "fs_text": "ERR DOBLE ALMA",
+                        "fs_text": "ERR ALMA",
                         "ok": False,
-                        **double_web_payload,
+                        **web_payload,
                         **frame_reinforcement_payload,
-                        "double_web_error": str(e),
+                        "web_geometry_error": str(e),
                         "moment_kgcm": M_value,
                     }
                 )
@@ -1913,18 +1873,13 @@ class SectionCheckPanel(QWidget):
             except Exception:
                 continue
 
-            fs_text = _get_text(self.tbl, r, self.COL_FS)
+            fs_text = _export_cell(self.tbl, r, self.COL_FS)
             fs_value = row_result["fs_final"]
             sec = row_result["sec"]
             no_flex_demand = bool(row_result["no_flex_demand"])
             chapon_context_error = row_result["chapon_context_error"]
             chapon_context_missing_fields = row_result["chapon_context_missing_fields"]
-            V_value = None
-            if self._shear_provider is not None and x_value is not None:
-                try:
-                    V_value = float(self._shear_provider(float(x_value)))
-                except Exception:
-                    V_value = None
+            V_value = self._numeric_demand(self._shear_provider, x_value, "Cortante")
 
             res = row_result["res"]
             sigma_top_calc_adm = row_result["sigma_top_calc_adm"]
@@ -1936,7 +1891,7 @@ class SectionCheckPanel(QWidget):
             wreq_bot = row_result["wreq_bot"]
             fs_top = row_result["fs_top"]
             fs_bot = row_result["fs_bot"]
-            double_web_payload = self._double_web_payload_for_row(r)
+            web_payload = self._web_payload_for_row(r)
             frame_reinforcement_payload = self._frame_reinforcement_payload()
             if no_flex_demand:
                 fs_value = math.inf
@@ -1944,32 +1899,33 @@ class SectionCheckPanel(QWidget):
             elif chapon_context_error:
                 fs_value = None
                 fs_text = "ERR CHAPÓN"
-            elif missing_materials:
-                fs_value = None
-                fs_text = "ERR MAT"
             elif governing_component is not None:
                 fs_value = row_result["fs_final"]
                 fs_text = _fmt2(fs_value)
             shear = self._compute_shear_check_data(sec, V_value, sigma_web_adm)
+            assessment = row_result["assessment"]
+            if not assessment["complete"] and not chapon_context_error:
+                fs_text = (FLEX_NO_DEMAND_TEXT if no_flex_demand else (_fmt2(fs_value) if fs_value is not None else "FS no disponible")) + " — " + assessment["status"]
             cards.append(
                 {
-                    "sec": _get_text(self.tbl, r, self.COL_SEC) or str(r + 1),
+                    "sec": str(r + 1),
                     "x_mm": _get_text(self.tbl, r, self.COL_X),
                     "h_web_mm": float(hweb),
                     "t_web_in": self._current_tweb_in(r),
                     "table_values": {
-                        "FS": _get_text(self.tbl, r, self.COL_FS),
-                        "Jx_cm4": _get_text(self.tbl, r, self.COL_JX),
-                        "ybar_cm": _get_text(self.tbl, r, self.COL_YBAR),
-                        "cmax_cm": _get_text(self.tbl, r, self.COL_CMAX),
-                        "Wdisp_cm3": _get_text(self.tbl, r, self.COL_WCRIT),
-                        "Wnec_cm3": _get_text(self.tbl, r, self.COL_WREQ),
-                        "Wcrit_cm3": _get_text(self.tbl, r, self.COL_WCRIT),
-                        "Wreq_cm3": _get_text(self.tbl, r, self.COL_WREQ),
-                        "sigma_max_kgcm2": _get_text(self.tbl, r, self.COL_SIGMAX),
+                        "FS": _export_cell(self.tbl, r, self.COL_FS),
+                        "Jx_cm4": _export_cell(self.tbl, r, self.COL_JX),
+                        "ybar_cm": _export_cell(self.tbl, r, self.COL_YBAR),
+                        "cmax_cm": _export_cell(self.tbl, r, self.COL_CMAX),
+                        "Wdisp_cm3": _export_cell(self.tbl, r, self.COL_WCRIT),
+                        "Wnec_cm3": _export_cell(self.tbl, r, self.COL_WREQ),
+                        "Wcrit_cm3": _export_cell(self.tbl, r, self.COL_WCRIT),
+                        "Wreq_cm3": _export_cell(self.tbl, r, self.COL_WREQ),
+                        "sigma_max_kgcm2": _export_cell(self.tbl, r, self.COL_SIGMAX),
                     },
                     "fs_text": fs_text or "-",
-                    "ok": is_fs_compliant(fs_value, nmin),
+                    "ok": False if chapon_context_error and not no_flex_demand else assessment["ok"],
+                    "assessment": assessment,
                     "material_error": row_result["material_error"],
                     "missing_material_components": missing_materials,
                     "section": sec,
@@ -1986,9 +1942,9 @@ class SectionCheckPanel(QWidget):
                     "chapon_included": isinstance(sec, CompositeSection) and sec.includes_chapon,
                     "chapon_context_error": bool(chapon_context_error),
                     "chapon_context_missing_fields": chapon_context_missing_fields,
-                    **double_web_payload,
+                    **web_payload,
                     **frame_reinforcement_payload,
-                    "double_web_error": row_result["double_web_error"],
+                    "web_geometry_error": row_result["web_geometry_error"],
                     "material_chapon": CHAPON_MATERIAL_ID,
                     "espesor_chapon": self._current_chapon_thickness_mm(),
                     "ancho_chapon": CHAPON_ANCHO_MM,
@@ -2047,109 +2003,21 @@ class SectionCheckPanel(QWidget):
         x_text = card["x_mm"] or "-"
         return (
             f"Seccion {card['sec']} | x = {x_text} mm\n"
-            f"h_viga = {_fmt_int(card['h_web_mm'])} mm | tw = {card['t_web_in']} in | FS = {card['fs_text']}"
+            f"h_viga = {float(card['h_web_mm']):.0f} mm | tw = {card['t_web_in']} in | FS = {card['fs_text']}"
         )
 
-    def _compute_shear_check_data(self, sec: ISection | CompositeSection, v_kg: Optional[float], sigma_web_adm_kgcm2: Optional[float]) -> Dict[str, Any]:
-        if isinstance(sec, CompositeSection):
-            return self._compute_composite_shear_check_data(sec, v_kg, sigma_web_adm_kgcm2)
+    def _compute_shear_check_data(self, sec, v_kg, sigma_web_adm_kgcm2):
+        ids, admissibles = self._flex_materials()
+        return shear_check_data(sec, v_kg, sigma_web_adm_kgcm2, n_beams=self.n_beams,
+                                material_ids=ids, admissibles=admissibles,
+                                material_records=self._material_records())
 
-        props = sec.props_mm()
-        ybar_mm = float(props["ybar_mm"])
-        h_total_mm = float(props["H_mm"])
-        layers = [
-            (0.0, float(sec.t_bot_mm), float(sec.b_f_mm)),
-            (float(sec.t_bot_mm), float(sec.t_bot_mm + sec.h_web_mm), float(sec.t_web_mm)),
-            (float(sec.t_bot_mm + sec.h_web_mm), h_total_mm, float(sec.b_f_mm)),
-        ]
+    def _compute_shear_numeric_data(self, sec, v_kg, sigma_web_adm_kgcm2):
+        return shear_numeric_data(sec, v_kg, sigma_web_adm_kgcm2, n_beams=self.n_beams)
 
-        q_mm3 = 0.0
-        for y0, y1, width_mm in layers:
-            ya = max(ybar_mm, y0)
-            yb = min(h_total_mm, y1)
-            if yb <= ya:
-                continue
-            area_mm2 = width_mm * (yb - ya)
-            y_centroid_mm = 0.5 * (ya + yb)
-            q_mm3 += area_mm2 * (y_centroid_mm - ybar_mm)
+    def _compute_composite_shear_check_data(self, sec, v_kg, sigma_web_adm_kgcm2):
+        return composite_shear_numeric_data(sec, v_kg, sigma_web_adm_kgcm2)
 
-        ix_total_cm4 = (float(props["Ix_mm4"]) * float(self.n_beams)) / (10.0 ** 4)
-        q_cm3 = q_mm3 / (10.0 ** 3)
-        if ybar_mm <= float(sec.t_bot_mm) + 1e-9:
-            t_na_mm = float(sec.b_f_mm)
-            zone = "ala inferior"
-        elif ybar_mm >= float(sec.t_bot_mm + sec.h_web_mm) - 1e-9:
-            t_na_mm = float(sec.b_f_mm)
-            zone = "ala superior"
-        else:
-            t_na_mm = float(sec.t_web_mm)
-            zone = "alma"
-        t_na_cm = t_na_mm / 10.0
-
-        tau_max = None
-        if v_kg is not None:
-            tau_max = abs(float(v_kg)) * q_cm3 / max(ix_total_cm4 * t_na_cm, 1e-12)
-
-        tau_adm = None if sigma_web_adm_kgcm2 is None else float(sigma_web_adm_kgcm2) / math.sqrt(3.0)
-        fs_shear = None
-        if tau_max is not None and tau_adm is not None:
-            fs_shear = tau_adm / max(tau_max, 1e-12)
-
-        return {
-            "V_kg": v_kg,
-            "Q_cm3": q_cm3,
-            "t_na_cm": t_na_cm,
-            "zone": zone,
-            "tau_max_kgcm2": tau_max,
-            "tau_adm_kgcm2": tau_adm,
-            "fs_shear": fs_shear,
-        }
-
-    def _compute_composite_shear_check_data(
-        self,
-        sec: CompositeSection,
-        v_kg: Optional[float],
-        sigma_web_adm_kgcm2: Optional[float],
-    ) -> Dict[str, Any]:
-        props = sec.props_mm()
-        ybar_global_mm = float(props.get("ybar_global_mm", props["ybar_mm"]))
-        y_max_mm = float(props.get("y_max_mm", props["H_mm"]))
-        q_mm3 = 0.0
-        t_na_mm = 0.0
-        for rect in sec.rects:
-            y0 = float(rect.y0_mm)
-            y1 = float(rect.y1_mm)
-            if y1 > ybar_global_mm:
-                ya = max(ybar_global_mm, y0)
-                yb = min(y_max_mm, y1)
-                if yb > ya:
-                    area_mm2 = float(rect.b_mm) * (yb - ya)
-                    y_centroid_mm = 0.5 * (ya + yb)
-                    q_mm3 += area_mm2 * (y_centroid_mm - ybar_global_mm)
-            if y0 <= ybar_global_mm <= y1:
-                t_na_mm += float(rect.b_mm)
-
-        ix_total_cm4 = float(props["Ix_mm4"]) / (10.0 ** 4)
-        q_cm3 = q_mm3 / (10.0 ** 3)
-        t_na_cm = t_na_mm / 10.0
-        tau_max = None
-        if v_kg is not None:
-            tau_max = abs(float(v_kg)) * q_cm3 / max(ix_total_cm4 * t_na_cm, 1e-12)
-
-        tau_adm = None if sigma_web_adm_kgcm2 is None else float(sigma_web_adm_kgcm2) / math.sqrt(3.0)
-        fs_shear = None
-        if tau_max is not None and tau_adm is not None:
-            fs_shear = tau_adm / max(tau_max, 1e-12)
-
-        return {
-            "V_kg": v_kg,
-            "Q_cm3": q_cm3,
-            "t_na_cm": t_na_cm,
-            "zone": "sección compuesta",
-            "tau_max_kgcm2": tau_max,
-            "tau_adm_kgcm2": tau_adm,
-            "fs_shear": fs_shear,
-        }
 
     def build_verification_export_payload(self, tmpdir: str, *, dpi: int = 300) -> Dict[str, Any]:
         """Arma datos del verificador para el pipeline único de memoria_calculo_docx."""
@@ -2158,6 +2026,10 @@ class SectionCheckPanel(QWidget):
 
         headers, data, row_ok = self._collect_table_export_data()
         cards = self._collect_section_export_cards()
+        # Keep the report's column contract and section identifiers independent
+        # of the visible table, whose first data column is now x.
+        headers = ["Sección", *headers]
+        data = [[str(row + 1), *values] for row, values in enumerate(data)]
         serial_cards: list[dict[str, Any]] = []
         for idx, card in enumerate(cards):
             item = dict(card)
@@ -2174,6 +2046,7 @@ class SectionCheckPanel(QWidget):
             "data": data,
             "row_ok": row_ok,
             "cards": serial_cards,
+            "longitudinal": self._longitudinal_result.to_dict() if self._longitudinal_result is not None else None,
             "fs_required": float(self.n_min.value()),
             "n_beams": int(self.n_beams),
             "include_bastidor_lateral": bool(self.chk_bastidor_lateral.isChecked()),
@@ -2269,7 +2142,7 @@ class SectionCheckPanel(QWidget):
             "sigma_piso_kgcm2": _sigma(self._current_material_id(self.cmb_mat_piso)),
             "t_top_in": self._current_thickness_in(self.cmb_t_top),
             "t_bot_in": self._current_thickness_in(self.cmb_t_bot),
-            "bf_text": self.lbl_bf.text(),
+            "bf_text": "5.0 in - 127 mm",
             "fs_min": float(self.n_min.value()),
             "n_beams": int(self.n_beams),
             "include_bastidor_lateral": bool(self.chk_bastidor_lateral.isChecked()),
@@ -2294,99 +2167,74 @@ class SectionCheckPanel(QWidget):
 
         for r in range(self.tbl.rowCount()):
             x_value = _try_float(_get_text(self.tbl, r, self.COL_X))
-            v_value = None
-            if self._shear_provider is not None and x_value is not None:
-                try:
-                    v_value = float(self._shear_provider(float(x_value)))
-                except Exception:
-                    v_value = None
+            v_value = self._numeric_demand(self._shear_provider, x_value, "Cortante")
             row = {
-                "sec": _get_text(self.tbl, r, self.COL_SEC),
+                "sec": str(r + 1),
                 "x_mm": _get_text(self.tbl, r, self.COL_X),
                 "h_web_mm": _get_text(self.tbl, r, self.COL_HWEB),
                 "t_web_in": self._current_tweb_in(r),
-                "M_kgcm": _get_text(self.tbl, r, self.COL_M),
+                "M_kgcm": _export_cell(self.tbl, r, self.COL_M),
                 "V_kg": "" if v_value is None else _fmt2(v_value),
-                "FS": _get_text(self.tbl, r, self.COL_FS),
-                "Jx_cm4": _get_text(self.tbl, r, self.COL_JX),
-                "ybar_cm": _get_text(self.tbl, r, self.COL_YBAR),
-                "cmax_cm": _get_text(self.tbl, r, self.COL_CMAX),
-                "Wcrit_cm3": _get_text(self.tbl, r, self.COL_WCRIT),
-                "Wreq_cm3": _get_text(self.tbl, r, self.COL_WREQ),
-                "sigma_max": _get_text(self.tbl, r, self.COL_SIGMAX),
-                **self._double_web_payload_for_row(r),
+                "FS": _export_cell(self.tbl, r, self.COL_FS),
+                "Jx_cm4": _export_cell(self.tbl, r, self.COL_JX),
+                "ybar_cm": _export_cell(self.tbl, r, self.COL_YBAR),
+                "cmax_cm": _export_cell(self.tbl, r, self.COL_CMAX),
+                "Wcrit_cm3": _export_cell(self.tbl, r, self.COL_WCRIT),
+                "Wreq_cm3": _export_cell(self.tbl, r, self.COL_WREQ),
+                "sigma_max": _export_cell(self.tbl, r, self.COL_SIGMAX),
+                **self._web_payload_for_row(r),
                 **self._frame_reinforcement_payload(),
             }
             out["rows"].append(row)
 
         return out
 
-    def build_inertia_profile_mm4(self, x_mm) -> Optional["np.ndarray"]:
-        """Interpolate geometry, then calculate I from the resulting section.
+    def section_geometry_snapshot(self) -> SectionGeometry:
+        """Capture effective geometric options; no Qt objects escape."""
+        return SectionGeometry(
+            t_top_in=_parse_frac_in(self._current_thickness_in(self.cmb_t_top)),
+            t_bot_in=_parse_frac_in(self._current_thickness_in(self.cmb_t_bot)),
+            n_beams=int(self.n_beams),
+            include_bastidor=self._include_bastidor_lateral_in_geometry(),
+            bastidor_height_mm=float(self.n_bastidor_lateral_altura.value()),
+            include_piso=self._include_piso_in_geometry(),
+            piso_thickness_mm=self._current_piso_thickness_mm(),
+            piso_width_mm=self._current_piso_width_mm(),
+            include_chapon=bool(self.chk_chapon.isChecked()),
+            chapon_thickness_mm=self._current_chapon_thickness_mm(),
+            chapon_end_mm=self._chapon_end_mm(),
+            include_frame_reinforcement=self._include_frame_reinforcement_in_geometry(),
+            frame_reinforcement_thickness_mm=self._current_frame_reinforcement_thickness_mm(),
+        )
 
-        Web height/thickness vary continuously between stations. Double-web
-        activation applies on [x_row, x_next); its offset interpolates only
-        between two active stations. Local plates obey their own limits.
-        Outside the sampled range the nearest row supplies the geometry.
-        """
-        import numpy as np
-
-        xq = np.asarray(x_mm, dtype=float).reshape(-1)
-        if xq.size == 0:
-            return None
-
-        samples = {}
+    def section_profile_snapshot(self) -> LongitudinalSectionProfile:
+        """Capture numeric rows once, retaining omission diagnostics for opt-in EI."""
+        diagnostics = list(self.numeric_input_errors())
+        stations = []
         for r in range(self.tbl.rowCount()):
-            x_row = _try_float(_get_text(self.tbl, r, self.COL_X))
-            hweb = _try_float(_get_text(self.tbl, r, self.COL_HWEB))
-            if x_row is None or hweb is None or hweb <= 0.0:
+            x_text = _get_text(self.tbl, r, self.COL_X)
+            h_text = _get_text(self.tbl, r, self.COL_HWEB)
+            x_row, hweb = _try_float(x_text), _try_float(h_text)
+            if x_row is None or hweb is None:
+                if x_text or h_text or self._row_web_count(r) != 1:
+                    diagnostics.append(f"Estación {r + 1}: posición o altura incompleta.")
                 continue
             try:
-                tweb_in = _parse_frac_in(self._current_tweb_in(r))
-                double_web = self._row_double_web_enabled(r)
-                offset = self._row_double_web_offset_mm(r)
-                sec = self._make_section(
-                    hweb,
-                    tweb_in,
-                    station_mm=x_row,
-                    double_web_enabled=double_web,
-                    double_web_inner_face_offset_mm=offset,
-                )
-                sec.props_mm()
-            except Exception:
+                station = SectionStation(
+                    x_row, hweb, _parse_frac_in(self._current_tweb_in(r)),
+                    self._row_web_count(r))
+            except Exception as exc:
+                diagnostics.append(f"Estación {r + 1}: {exc}")
                 continue
-            samples[float(x_row)] = (hweb, tweb_in, double_web, offset)
+            stations.append(station)
+        return LongitudinalSectionProfile(
+            self.section_geometry_snapshot(), tuple(stations), tuple(diagnostics))
 
-        if not samples:
+    def build_inertia_profile_mm4(self, x_mm) -> Optional["np.ndarray"]:
+        """Legacy behavior, delegated to an immutable, Qt-independent snapshot."""
+        if self.numeric_input_errors():
             return None
-
-        xs = np.asarray(sorted(samples.keys()), dtype=float)
-        geometries = [samples[float(x)] for x in xs]
-        heights = np.interp(xq, xs, [geometry[0] for geometry in geometries])
-        thicknesses = np.interp(xq, xs, [geometry[1] for geometry in geometries])
-        indices = np.clip(np.searchsorted(xs, xq, side="right") - 1, 0, xs.size - 1)
-        ix = np.empty_like(xq)
-        cache = {}
-        for i, (x, index, hweb, tweb_in) in enumerate(zip(xq, indices, heights, thicknesses)):
-            _, _, double_web, offset = geometries[index]
-            if double_web and index + 1 < xs.size and geometries[index + 1][2]:
-                next_offset = geometries[index + 1][3]
-                fraction = float(np.clip((x - xs[index]) / (xs[index + 1] - xs[index]), 0.0, 1.0))
-                offset = float(offset) + fraction * (float(next_offset) - float(offset))
-            # Cache by actual geometry: a station interval can contain a taper.
-            key = (float(hweb), float(tweb_in), double_web, offset,
-                   self._include_chapon_in_geometry(float(x)))
-            if key not in cache:
-                sec = self._make_section(
-                    hweb,
-                    tweb_in,
-                    station_mm=float(x),
-                    double_web_enabled=double_web,
-                    double_web_inner_face_offset_mm=offset,
-                )
-                cache[key] = float(sec.props_mm()["Ix_mm4"]) * self._calculation_n_beams(sec)
-            ix[i] = cache[key]
-        return ix
+        return self.section_profile_snapshot().inertia_mm4(x_mm)
 
     def export_state(self) -> Dict[str, Any]:
         rows: List[Dict[str, str]] = []
@@ -2396,8 +2244,7 @@ class SectionCheckPanel(QWidget):
                     "x_mm": _get_text(self.tbl, r, self.COL_X),
                     "h_web_mm": _get_text(self.tbl, r, self.COL_HWEB),
                     "t_web_in": self._current_tweb_in(r),
-                    "double_web_enabled": self._row_double_web_enabled(r),
-                    "double_web_inner_face_offset_mm": self._row_double_web_offset_mm(r),
+                    "web_count": self._row_web_count(r),
                 }
             )
         return {
@@ -2429,11 +2276,15 @@ class SectionCheckPanel(QWidget):
         if not isinstance(state, dict):
             return
 
+        state = normalize_section_webs(state)  # Validate every count before changing widgets.
+
         def _set_combo_data(cmb: QComboBox, value: Any) -> None:
             idx = cmb.findData(value)
             if idx >= 0:
                 cmb.setCurrentIndex(idx)
 
+        blockers = [QSignalBlocker(w) for w in self.findChildren(QWidget)
+                    if isinstance(w, (QComboBox, QAbstractSpinBox, QCheckBox))]
         self.blockSignals(True)
         self.tbl.blockSignals(True)
         try:
@@ -2493,26 +2344,14 @@ class SectionCheckPanel(QWidget):
             if isinstance(rows, list):
                 for r in range(self.tbl.rowCount()):
                     row = rows[r] if r < len(rows) and isinstance(rows[r], dict) else {}
-                    _set_item(self.tbl, r, self.COL_X, str(row.get("x_mm", "")))
-                    _set_item(self.tbl, r, self.COL_HWEB, str(row.get("h_web_mm", "")))
+                    _set_item(self.tbl, r, self.COL_X, numeric_text(row.get("x_mm", "")))
+                    _set_item(self.tbl, r, self.COL_HWEB, numeric_text(row.get("h_web_mm", "")))
                     if r < len(self._tweb_widgets):
                         _set_combo_data(self._tweb_widgets[r], row.get("t_web_in"))
-                    if r < len(self._double_web_widgets):
-                        chk = self._double_web_widgets[r]
-                        chk.blockSignals(True)
-                        try:
-                            chk.setChecked(bool(row.get("double_web_enabled", False)))
-                        finally:
-                            chk.blockSignals(False)
-                    offset = row.get("double_web_inner_face_offset_mm")
-                    _set_item(
-                        self.tbl,
-                        r,
-                        self.COL_DOUBLE_WEB_OFFSET,
-                        "" if offset is None else str(offset),
-                    )
-                    self._sync_double_web_row_controls(r)
+                    self._web_count_widgets[r].setValue(row.get("web_count", 1))
+
         finally:
+            del blockers
             self.tbl.blockSignals(False)
             self.blockSignals(False)
 

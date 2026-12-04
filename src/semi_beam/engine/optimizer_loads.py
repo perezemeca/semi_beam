@@ -4,7 +4,8 @@ from dataclasses import dataclass, replace
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from semi_beam.domain.loads import DistUniform, PointForce, PointMoment
-from semi_beam.engine.constraints import check_no_overlap, dist_interval
+from semi_beam.engine.constraints import dist_interval
+from semi_beam.engine.reaction_admissibility import ReactionAdmissibility, evaluate_reactions, summary_lines
 from semi_beam.engine.reactions import (
     ReactionLoad,
     ReactionsResult,
@@ -49,6 +50,7 @@ class OptimizerSolution:
     min_margin: float
     feasible: bool
     notes: List[str]
+    admissibility: Optional[ReactionAdmissibility] = None
 
 
 def _frange(lo: float, hi: float, step: float) -> List[float]:
@@ -85,34 +87,11 @@ def _clone_load_with_position(load: ReactionLoad, pos_mm: float) -> ReactionLoad
     raise TypeError(f"Tipo de carga no soportado: {type(load)!r}")
 
 
-def _build_dist_intervals(loads: Sequence[ReactionLoad]) -> List[Tuple[float, float]]:
-    intervals: List[Tuple[float, float]] = []
-    for load in loads:
-        if isinstance(load, DistUniform):
-            x1 = float(load.x0_mm)
-            x2 = float(load.x0_mm) + float(load.Lq_mm)
-            intervals.append((x1, x2))
-    return intervals
-
-
 def _evaluate_config(config: OptimizerConfig, loads: Sequence[ReactionLoad], x_t_mm: Optional[float], offset_mm: Optional[float]) -> OptimizerSolution:
     limits = dict(config.support_limits or {})
     notes: List[str] = []
 
-    intervals = _build_dist_intervals(loads)
-    ok, pairs = check_no_overlap(intervals)
-    if not ok:
-        notes.append(f"Hay distribuidas solapadas: {pairs}.")
-        return OptimizerSolution(
-            loads=list(loads),
-            x_t_mm=x_t_mm,
-            offset_mm=offset_mm,
-            reactions=ReactionsResult(reacciones={}, Fy_total_residual=0.0, M0_residual=0.0, notes=[]),
-            min_margin=float("-inf"),
-            feasible=False,
-            notes=notes,
-        )
-
+    # The reaction solvers superpose all rows, including overlapping distributions.
     if config.support_mode == "2":
         result = solve_reactions_2support(
             config.L_mm,
@@ -120,15 +99,16 @@ def _evaluate_config(config: OptimizerConfig, loads: Sequence[ReactionLoad], x_t
             loads,
         )
         min_margin = min(_limit_margin(name, value, limits) for name, value in result.reacciones.items()) if result.reacciones else float("-inf")
-        feasible = all(_limit_margin(name, value, limits) >= 0.0 for name, value in result.reacciones.items())
+        admissibility = evaluate_reactions(result.reacciones, limits)
         return OptimizerSolution(
             loads=list(loads),
             x_t_mm=None,
             offset_mm=None,
             reactions=result,
             min_margin=min_margin,
-            feasible=feasible,
+            feasible=admissibility.admissible,
             notes=notes + list(result.notes),
+            admissibility=admissibility,
         )
 
     xd = float(x_t_mm) - float(offset_mm)
@@ -140,15 +120,16 @@ def _evaluate_config(config: OptimizerConfig, loads: Sequence[ReactionLoad], x_t
         loads,
     )
     min_margin = min(_limit_margin(name, value, limits) for name, value in result.reacciones.items()) if result.reacciones else float("-inf")
-    feasible = all(_limit_margin(name, value, limits) >= 0.0 for name, value in result.reacciones.items())
+    admissibility = evaluate_reactions(result.reacciones, limits)
     return OptimizerSolution(
         loads=list(loads),
         x_t_mm=float(x_t_mm),
         offset_mm=float(offset_mm),
         reactions=result,
         min_margin=min_margin,
-        feasible=feasible,
+        feasible=admissibility.admissible,
         notes=notes + list(result.notes),
+        admissibility=admissibility,
     )
 
 
@@ -209,7 +190,18 @@ def search_configuration(
         if config.x_t_min_mm is None or config.x_t_max_mm is None or config.x_t_mm is None or config.offset_mm is None:
             raise ValueError("La búsqueda en 3 apoyos requiere x_t actual, x_t_min, x_t_max y offset actual.")
 
-    initial = _evaluate_config(config, base_loads, config.x_t_mm, config.offset_mm)
+    counts = dict(admissible=0, incompatible=0, overloaded=0, unaccredited=0)
+
+    def evaluate(loads, xt, offset):
+        candidate = _evaluate_config(config, loads, xt, offset)
+        assessment = candidate.admissibility
+        counts["admissible"] += int(candidate.feasible)
+        counts["incompatible"] += int(assessment is not None and assessment.incompatible)
+        counts["overloaded"] += int(assessment is not None and assessment.overloaded)
+        counts["unaccredited"] += int(assessment is None or assessment.unaccredited)
+        return candidate
+
+    initial = evaluate(base_loads, config.x_t_mm, config.offset_mm)
     best = initial
     feasible_best = initial if initial.feasible else None
 
@@ -229,7 +221,7 @@ def search_configuration(
                     raise RuntimeError("Búsqueda cancelada por el usuario.")
 
                 choices = _frange(var.lo, var.hi, step)
-                current_best = _evaluate_config(config, current_loads, current_xt, current_offset)
+                current_best = evaluate(current_loads, current_xt, current_offset)
                 chosen_value = getattr(current_best, "x_t_mm", None)
                 local_best = current_best
                 local_loads = list(current_loads)
@@ -243,18 +235,14 @@ def search_configuration(
                             xd = float(cand_xt) - float(cand_offset)
                             if not (float(config.x_k_mm) + 1e-6 < xd < float(cand_xt) - 1e-6):
                                 continue
-                        evaluated = _evaluate_config(config, cand_loads, cand_xt, cand_offset)
+                        evaluated = evaluate(cand_loads, cand_xt, cand_offset)
                     except Exception:
                         continue
 
-                    better = False
-                    if maximize_margin:
-                        better = evaluated.min_margin > local_best.min_margin
-                    else:
-                        if local_best.feasible:
-                            better = evaluated.feasible and evaluated.min_margin > local_best.min_margin
-                        else:
-                            better = evaluated.feasible or evaluated.min_margin > local_best.min_margin
+                    # Both modes rank admissible candidates by the existing
+                    # margin; an incompatible high margin cannot displace one.
+                    better = (evaluated.feasible if evaluated.feasible != local_best.feasible
+                              else evaluated.min_margin > local_best.min_margin)
 
                     if better:
                         local_best = evaluated
@@ -266,7 +254,8 @@ def search_configuration(
                 current_xt = local_xt
                 current_offset = local_offset
 
-                if feasible_best is None or (local_best.feasible and local_best.min_margin > feasible_best.min_margin):
+                # Keep infeasible improvements in best, never in feasible_best.
+                if local_best.feasible and (feasible_best is None or local_best.min_margin > feasible_best.min_margin):
                     feasible_best = local_best
                 if local_best.min_margin > best.min_margin or (local_best.feasible and not best.feasible):
                     best = local_best
@@ -282,10 +271,17 @@ def search_configuration(
 
     final_solution = feasible_best if feasible_best is not None else best
     final_notes = list(final_solution.notes)
+    if final_solution.admissibility is not None:
+        final_notes.extend(summary_lines(final_solution.admissibility))
+    final_notes.append(
+        f"Evaluaciones: {counts['admissible']} admisibles; {counts['incompatible']} incompatibles; "
+        f"{counts['overloaded']} sobrecargadas; {counts['unaccredited']} no acreditadas "
+        "(motivos pueden coincidir; incluye reevaluaciones).")
     if final_solution.feasible:
-        final_notes.append("Se encontró una configuración que cumple los límites ingresados.")
+        final_notes.append("Se encontró una configuración admisible respecto de sentido y máximos ingresados.")
     else:
-        final_notes.append("No se encontró una configuración factible con la grilla definida.")
+        final_notes.append("No se encontró una configuración factible con la grilla definida: ningún candidato admisible. "
+                           "Se conserva un candidato diagnóstico, no admisible o no acreditado; no es una aprobación física.")
     return OptimizerSolution(
         loads=list(final_solution.loads),
         x_t_mm=final_solution.x_t_mm,
@@ -294,5 +290,6 @@ def search_configuration(
         min_margin=final_solution.min_margin,
         feasible=final_solution.feasible,
         notes=final_notes,
+        admissibility=final_solution.admissibility,
     )
 
